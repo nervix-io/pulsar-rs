@@ -76,6 +76,8 @@ struct Script {
     /// Whether the next message of a registered producer makes the broker close that producer
     /// instead, as a broker does that unloads the topic. Every other one gets its receipt.
     closes_producer: bool,
+    /// Whether the broker closes each producer right after it took its registration.
+    closes_registered: bool,
 }
 
 struct Broker {
@@ -138,6 +140,10 @@ impl Broker {
         self.script.lock().unwrap().closes_producer = true;
     }
 
+    fn close_every_producer_once_registered(&self, closes: bool) {
+        self.script.lock().unwrap().closes_registered = closes;
+    }
+
     async fn event(&mut self) -> Event {
         timeout(PATIENCE, self.events.recv())
             .await
@@ -196,16 +202,41 @@ impl ServedConnection {
                     return;
                 };
             }
+            let registers = message.command.producer.as_ref().map(|p| p.producer_id);
             let Some(command) = self.answer(message) else {
                 continue;
             };
-            let reply = Message {
-                command,
-                payload: None,
-            };
-            if self.stream.send(reply).await.is_err() {
+            let mut replies = vec![command];
+            if let Some(producer_id) = registers {
+                let closes = self.script.lock().unwrap().closes_registered;
+                if closes && self.registered.remove(&producer_id) {
+                    replies.push(Self::closed(producer_id));
+                }
+            }
+            // Written together, so that the client reads them in one turn.
+            for command in replies {
+                let reply = Message {
+                    command,
+                    payload: None,
+                };
+                if self.stream.feed(reply).await.is_err() {
+                    return;
+                }
+            }
+            if self.stream.flush().await.is_err() {
                 return;
             }
+        }
+    }
+
+    fn closed(producer_id: u64) -> BaseCommand {
+        BaseCommand {
+            r#type: CommandType::CloseProducer as i32,
+            close_producer: Some(CommandCloseProducer {
+                producer_id,
+                request_id: u64::MAX,
+            }),
+            ..Default::default()
         }
     }
 
@@ -302,14 +333,7 @@ impl ServedConnection {
             let closes_producer = std::mem::take(&mut self.script.lock().unwrap().closes_producer);
             if closes_producer {
                 self.registered.remove(&send.producer_id);
-                return Some(BaseCommand {
-                    r#type: CommandType::CloseProducer as i32,
-                    close_producer: Some(CommandCloseProducer {
-                        producer_id: send.producer_id,
-                        request_id: u64::MAX,
-                    }),
-                    ..Default::default()
-                });
+                return Some(Self::closed(send.producer_id));
             }
             self.report(Event::Stored {
                 producer_id: send.producer_id,
@@ -480,6 +504,41 @@ async fn a_message_fails_when_the_broker_closes_its_producer_and_the_producer_re
     );
     let (_, _, payload) = stored(broker.event().await);
     assert_eq!(payload, b"second");
+}
+
+#[tokio::test]
+async fn a_message_registers_its_producer_once_however_often_the_broker_closes_it() {
+    let mut broker = Broker::start(0).await;
+    let mut producer = broker.producer().await;
+    registered(broker.event().await);
+    broker.drop_connections();
+    lost(&producer).await;
+
+    broker.close_every_producer_once_registered(true);
+    for attempt in 0..20 {
+        match send(&mut producer, "let go").await {
+            Err(Error::Producer(ProducerError::Connection(ConnectionError::ProducerClosed))) => {}
+            outcome => panic!("attempt {attempt} fails with the close: {outcome:?}"),
+        }
+        lost(&producer).await;
+    }
+    broker.close_every_producer_once_registered(false);
+    send(&mut producer, "kept").await.unwrap();
+
+    let mut registrations = 0;
+    while let Some(Some(event)) = broker.events.recv().now_or_never() {
+        match event {
+            Event::Registered { .. } => registrations += 1,
+            Event::Stored { payload, .. } => assert_eq!(payload, b"kept"),
+            // A message can be on its way when its producer is closed.
+            Event::Unregistered { payload } => assert_eq!(payload, b"let go"),
+            Event::Refused { .. } => panic!("the broker refuses nothing here"),
+        }
+    }
+    assert_eq!(
+        registrations, 21,
+        "each message registers the producer once"
+    );
 }
 
 #[tokio::test]

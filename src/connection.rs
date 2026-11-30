@@ -626,10 +626,17 @@ impl<Exe: Executor> ConnectionSender<Exe> {
             producer_id,
             closed,
         });
-        self.send_message(msg, RequestKey::RequestId(request_id), |resp| {
-            resp.command.producer_success
-        })
-        .await
+        let created = self
+            .send_message(msg, RequestKey::RequestId(request_id), |resp| {
+                resp.command.producer_success
+            })
+            .await;
+        if created.is_err() {
+            let _ = self
+                .registrations
+                .unbounded_send(Register::RemoveProducer { producer_id });
+        }
+        created
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]

@@ -1031,6 +1031,7 @@ async fn send_message<Exe>(
 where
     Exe: Executor,
 {
+    let mut registered_again = false;
     loop {
         // The broker answers no message of a producer it holds no registration of, on whatever
         // connection the message arrives, so a producer that lost its own registers before it
@@ -1081,6 +1082,19 @@ where
             }
         }
 
+        // One message registers its producer once. A broker that takes the producer and lets it go
+        // again would otherwise be asked without end.
+        if registered_again {
+            let closed = registration
+                .as_ref()
+                .is_some_and(|registration| registration.closed.is_recorded());
+            let lost = if closed {
+                ConnectionError::ProducerClosed
+            } else {
+                ConnectionError::Disconnected
+            };
+            return Err(ProducerError::Connection(lost).into());
+        }
         register_again(
             client,
             topic,
@@ -1091,6 +1105,7 @@ where
             schema_version,
         )
         .await?;
+        registered_again = true;
     }
 }
 
