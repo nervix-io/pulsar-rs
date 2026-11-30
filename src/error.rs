@@ -89,6 +89,9 @@ pub enum ConnectionError {
     Io(io::Error),
     SlowDown,
     Disconnected,
+    /// The broker closed the producer, as it does when it unloads the topic, so it answers no
+    /// message of it until the producer is registered again. The connection stays usable.
+    ProducerClosed,
     PulsarError(Option<crate::message::proto::ServerError>, Option<String>),
     Unexpected(String),
     Decoding(String),
@@ -214,6 +217,7 @@ impl fmt::Display for ConnectionError {
             ConnectionError::Io(e) => write!(f, "{e}"),
             ConnectionError::SlowDown => write!(f, "SlowDown"),
             ConnectionError::Disconnected => write!(f, "Disconnected"),
+            ConnectionError::ProducerClosed => write!(f, "the broker closed the producer"),
             ConnectionError::PulsarError(e, s) => {
                 write!(f, "Server error ({:?}): {}", e, s.as_deref().unwrap_or(""))
             }

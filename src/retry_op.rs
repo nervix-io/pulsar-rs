@@ -3,7 +3,7 @@ use std::{io::ErrorKind, sync::Arc, time::Instant};
 use futures::channel::mpsc::{self, UnboundedReceiver};
 
 use crate::{
-    connection::Connection,
+    connection::{Connection, ProducerClosed},
     error::{ConnectionError, ConsumerError},
     message::Message,
     proto, BrokerAddress, ConsumerOptions, Error, Executor, ProducerOptions, Pulsar, SubType,
@@ -148,16 +148,27 @@ pub async fn retry_subscribe_consumer<Exe: Executor>(
     Ok(messages)
 }
 
-pub async fn retry_create_producer<Exe: Executor>(
+/// A producer the broker created.
+pub(crate) struct CreatedProducer<Exe: Executor> {
+    /// The connection the broker created it on.
+    pub(crate) connection: Arc<Connection<Exe>>,
+    /// Whether the broker closed it on `connection` since.
+    pub(crate) closed: ProducerClosed,
+    pub(crate) name: String,
+    pub(crate) schema_version: Option<Vec<u8>>,
+}
+
+/// Creates the producer on a connection to the broker at `addr`, and hands that connection over
+/// only with the producer the broker created on it.
+pub(crate) async fn retry_create_producer<Exe: Executor>(
     client: &Pulsar<Exe>,
-    connection: &mut Arc<Connection<Exe>>,
     mut addr: BrokerAddress,
     topic: &String,
     producer_id: u64,
     producer_name: Option<String>,
     options: &ProducerOptions,
-) -> Result<(String, Option<Vec<u8>>), Error> {
-    *connection = client.manager.get_connection(&addr).await?;
+) -> Result<CreatedProducer<Exe>, Error> {
+    let mut connection = client.manager.get_connection(&addr).await?;
     let mut current_retries = 0u32;
     let start = Instant::now();
 
@@ -167,6 +178,7 @@ pub async fn retry_create_producer<Exe: Executor>(
             connection.id(),
             addr.url,
         );
+        let closed = ProducerClosed::default();
         match connection
             .sender()
             .create_producer(
@@ -174,6 +186,7 @@ pub async fn retry_create_producer<Exe: Executor>(
                 producer_id,
                 producer_name.clone(),
                 options.clone(),
+                closed.clone(),
             )
             .await
         {
@@ -225,12 +238,17 @@ pub async fn retry_create_producer<Exe: Executor>(
                         current_retries + 1,
                     );
                 }
-                return Ok((partial_success.producer_name, schema_version));
+                return Ok(CreatedProducer {
+                    connection,
+                    closed,
+                    name: partial_success.producer_name,
+                    schema_version,
+                });
             }
             Err(err) => {
                 handle_retry_error(
                     client,
-                    connection,
+                    &mut connection,
                     &mut addr,
                     topic,
                     "TopicProducer::create",

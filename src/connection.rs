@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -50,9 +50,41 @@ pub(crate) enum Register {
     RemoveConsumer {
         consumer_id: u64,
     },
+    /// The producer is about to be created on this connection, so an earlier close of it no longer
+    /// holds.
+    Producer {
+        producer_id: u64,
+        closed: ProducerClosed,
+    },
+    RemoveProducer {
+        producer_id: u64,
+    },
     Ping {
         resolver: oneshot::Sender<()>,
     },
+}
+
+/// Whether the broker closed one producer on one connection. The connection's receiver records it
+/// and the producer reads it before it sends.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProducerClosed(Arc<AtomicBool>);
+
+impl ProducerClosed {
+    fn record(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_recorded(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// What the broker last said of a producer created on a connection.
+enum ProducerState {
+    /// Nothing that ends it. The producer reads the flag.
+    Open(ProducerClosed),
+    /// The broker closed it and answers no message of it any more.
+    Closed,
 }
 
 /// identifier for a message
@@ -62,6 +94,7 @@ pub enum RequestKey {
     ProducerSend { producer_id: u64, sequence_id: u64 },
     Consumer { consumer_id: u64 },
     CloseConsumer { consumer_id: u64, request_id: u64 },
+    CloseProducer { producer_id: u64 },
     AuthChallenge,
 }
 
@@ -98,6 +131,7 @@ pub(crate) struct Receiver<S: Stream<Item = Result<Message, ConnectionError>>> {
     error: SharedError,
     pending_requests: BTreeMap<RequestKey, oneshot::Sender<Message>>,
     consumers: BTreeMap<u64, mpsc::UnboundedSender<Message>>,
+    producers: BTreeMap<u64, ProducerState>,
     received_messages: BTreeMap<RequestKey, Message>,
     registrations: Pin<Box<mpsc::UnboundedReceiver<Register>>>,
     shutdown: Pin<Box<oneshot::Receiver<()>>>,
@@ -122,10 +156,103 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Receiver<S> {
             pending_requests: BTreeMap::new(),
             received_messages: BTreeMap::new(),
             consumers: BTreeMap::new(),
+            producers: BTreeMap::new(),
             registrations: Box::pin(registrations),
             shutdown: Box::pin(shutdown),
             ping: None,
             auth_challenge,
+        }
+    }
+
+    /// Takes in every registration made so far, and is ready once no more can come.
+    fn take_registrations(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            match self.registrations.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Register::Request { key, resolver })) => {
+                    let answer = match self.received_messages.remove(&key) {
+                        Some(msg) => Some(msg),
+                        None => self
+                            .closed_producer_of(&key)
+                            .map(|producer_id| messages::close_producer(producer_id, u64::MAX)),
+                    };
+                    match answer {
+                        Some(msg) => {
+                            let _ = resolver.send(msg);
+                        }
+                        None => {
+                            self.pending_requests.insert(key, resolver);
+                        }
+                    }
+                }
+                Poll::Ready(Some(Register::Producer {
+                    producer_id,
+                    closed,
+                })) => {
+                    self.producers
+                        .insert(producer_id, ProducerState::Open(closed));
+                }
+                Poll::Ready(Some(Register::RemoveProducer { producer_id })) => {
+                    self.producers.remove(&producer_id);
+                }
+                Poll::Ready(Some(Register::Consumer {
+                    consumer_id,
+                    resolver,
+                })) => {
+                    self.consumers.insert(consumer_id, resolver);
+                }
+                Poll::Ready(Some(Register::RemoveConsumer { consumer_id })) => {
+                    self.consumers.remove(&consumer_id);
+                }
+                Poll::Ready(Some(Register::Ping { resolver })) => {
+                    self.ping = Some(resolver);
+                }
+                Poll::Ready(None) => return Poll::Ready(()),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
+    /// The producer whose receipt `key` waits for, when the broker closed it and so answers no
+    /// message of it.
+    fn closed_producer_of(&self, key: &RequestKey) -> Option<u64> {
+        let RequestKey::ProducerSend { producer_id, .. } = key else {
+            return None;
+        };
+        match self.producers.get(producer_id) {
+            Some(ProducerState::Closed) => Some(*producer_id),
+            Some(ProducerState::Open(_)) | None => None,
+        }
+    }
+
+    /// Records that the broker closed the producer and ends every send of it that still waits for
+    /// a receipt, which can no longer come.
+    fn close_producer(&mut self, producer_id: u64, close: &Message) {
+        let Some(state) = self.producers.get_mut(&producer_id) else {
+            debug!("the broker closed producer {producer_id}, which is not created here");
+            return;
+        };
+        if let ProducerState::Open(closed) = state {
+            closed.record();
+        }
+        *state = ProducerState::Closed;
+        let first = RequestKey::ProducerSend {
+            producer_id,
+            sequence_id: 0,
+        };
+        let last = RequestKey::ProducerSend {
+            producer_id,
+            sequence_id: u64::MAX,
+        };
+        let waiting: Vec<RequestKey> = self
+            .pending_requests
+            .range(first..=last)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in waiting {
+            if let Some(resolver) = self.pending_requests.remove(&key) {
+                // We don't care if the receiver has dropped their future
+                let _ = resolver.send(close.clone());
+            }
         }
     }
 }
@@ -144,36 +271,9 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Future for Receiver<S> 
         }
 
         //Are we worried about starvation here?
-        loop {
-            match self.registrations.as_mut().poll_next(cx) {
-                Poll::Ready(Some(Register::Request { key, resolver })) => {
-                    match self.received_messages.remove(&key) {
-                        Some(msg) => {
-                            let _ = resolver.send(msg);
-                        }
-                        None => {
-                            self.pending_requests.insert(key, resolver);
-                        }
-                    }
-                }
-                Poll::Ready(Some(Register::Consumer {
-                    consumer_id,
-                    resolver,
-                })) => {
-                    self.consumers.insert(consumer_id, resolver);
-                }
-                Poll::Ready(Some(Register::RemoveConsumer { consumer_id })) => {
-                    self.consumers.remove(&consumer_id);
-                }
-                Poll::Ready(Some(Register::Ping { resolver })) => {
-                    self.ping = Some(resolver);
-                }
-                Poll::Ready(None) => {
-                    self.error.set(ConnectionError::Disconnected);
-                    return Poll::Ready(Err(()));
-                }
-                Poll::Pending => break,
-            }
+        if self.take_registrations(cx).is_ready() {
+            self.error.set(ConnectionError::Disconnected);
+            return Poll::Ready(Err(()));
         }
 
         loop {
@@ -204,8 +304,10 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Future for Receiver<S> 
                                 if let Some(resolver) = self.pending_requests.remove(&key) {
                                     // We don't care if the receiver has dropped their future
                                     let _ = resolver.send(msg);
-                                } else {
+                                } else if self.closed_producer_of(&key).is_none() {
                                     self.received_messages.insert(key, msg);
+                                } else {
+                                    debug!("dropping the receipt of a closed producer's message");
                                 }
                             }
                             Some(RequestKey::Consumer { consumer_id }) => {
@@ -236,6 +338,16 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Future for Receiver<S> 
                                         error!("ConnectionReceiver: error transmitting message to consumer: {:?}", res);
                                     }
                                 }
+                            }
+                            Some(RequestKey::CloseProducer { producer_id }) => {
+                                info!("the broker closed producer {producer_id}");
+                                // The broker can close a producer right after it answered its
+                                // registration, which then is still in the queue.
+                                if self.take_registrations(cx).is_ready() {
+                                    self.error.set(ConnectionError::Disconnected);
+                                    return Poll::Ready(Err(()));
+                                }
+                                self.close_producer(producer_id, &msg);
                             }
                             Some(RequestKey::AuthChallenge) => {
                                 debug!("Received AuthChallenge");
@@ -498,19 +610,33 @@ impl<Exe: Executor> ConnectionSender<Exe> {
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    pub async fn create_producer(
+    pub(crate) async fn create_producer(
         &self,
         topic: String,
         producer_id: u64,
         producer_name: Option<String>,
         options: ProducerOptions,
+        closed: ProducerClosed,
     ) -> Result<proto::CommandProducerSuccess, ConnectionError> {
         let request_id = self.request_id.get();
         let msg = messages::create_producer(topic, producer_name, producer_id, request_id, options);
-        self.send_message(msg, RequestKey::RequestId(request_id), |resp| {
-            resp.command.producer_success
-        })
-        .await
+        // Recorded before the request is written, so a close that follows the broker's answer finds
+        // it. A receiver that has ended fails the request below too.
+        let _ = self.registrations.unbounded_send(Register::Producer {
+            producer_id,
+            closed,
+        });
+        let created = self
+            .send_message(msg, RequestKey::RequestId(request_id), |resp| {
+                resp.command.producer_success
+            })
+            .await;
+        if created.is_err() {
+            let _ = self
+                .registrations
+                .unbounded_send(Register::RemoveProducer { producer_id });
+        }
+        created
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -545,10 +671,15 @@ impl<Exe: Executor> ConnectionSender<Exe> {
     ) -> Result<proto::CommandSuccess, ConnectionError> {
         let request_id = self.request_id.get();
         let msg = messages::close_producer(producer_id, request_id);
-        self.send_message(msg, RequestKey::RequestId(request_id), |resp| {
-            resp.command.success
-        })
-        .await
+        let closed = self
+            .send_message(msg, RequestKey::RequestId(request_id), |resp| {
+                resp.command.success
+            })
+            .await;
+        let _ = self
+            .registrations
+            .unbounded_send(Register::RemoveProducer { producer_id });
+        closed
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -1519,6 +1650,9 @@ where
             crate::error::server_error(e.error),
             Some(e.message),
         ))
+    } else if message.command.close_producer.is_some() {
+        // The broker closed the producer this request is of, so it never answers the request.
+        Err(ConnectionError::ProducerClosed)
     } else if let Some(e) = message.command.send_error {
         // The broker refused one message it received, such as one above a topic's
         // `maxMessageSize` policy, and keeps the connection and the producer open.
@@ -1987,12 +2121,14 @@ mod tests {
         channel::{mpsc, oneshot},
         lock::Mutex,
         stream::StreamExt,
-        SinkExt,
+        FutureExt, SinkExt,
     };
     use tokio::{net::TcpListener, sync::RwLock};
     use uuid::Uuid;
 
-    use super::{messages, Connection, ConnectionSender, Receiver};
+    use super::{
+        messages, Connection, ConnectionSender, ProducerClosed, Receiver, Register, RequestKey,
+    };
     #[cfg(any(
         feature = "tokio-runtime",
         feature = "tokio-rustls-runtime-aws-lc-rs",
@@ -2009,6 +2145,69 @@ mod tests {
             CommandConnected, CommandError, CommandSendError, ServerError,
         },
     };
+
+    /// A broker can close a producer right after it created it. The answer and the close are then
+    /// read in one turn of the receiver, while what the producer registered is still queued.
+    #[tokio::test]
+    async fn receiver_finds_the_queued_registration_of_a_producer_the_broker_closes() {
+        let producer_id = 7;
+        let closed = ProducerClosed::default();
+        let (registrations_tx, registrations_rx) = mpsc::unbounded();
+        let (resolver, answer) = oneshot::channel();
+        let mut queued = Some((closed.clone(), resolver, registrations_tx.clone()));
+        let inbound = futures::stream::poll_fn(move |_| {
+            let Some((closed, resolver, registrations)) = queued.take() else {
+                return std::task::Poll::Pending;
+            };
+            registrations
+                .unbounded_send(Register::Producer {
+                    producer_id,
+                    closed,
+                })
+                .unwrap();
+            registrations
+                .unbounded_send(Register::Request {
+                    key: RequestKey::ProducerSend {
+                        producer_id,
+                        sequence_id: 0,
+                    },
+                    resolver,
+                })
+                .unwrap();
+            std::task::Poll::Ready(Some(Ok(messages::close_producer(producer_id, u64::MAX))))
+        });
+        let (control_tx, _control_rx) = async_channel::unbounded();
+        let (_receiver_shutdown_tx, receiver_shutdown_rx) = oneshot::channel();
+        let (auth_challenge_tx, _auth_challenge_rx) = mpsc::unbounded();
+        let mut receiver = Receiver::new(
+            inbound,
+            control_tx,
+            SharedError::new(),
+            registrations_rx,
+            receiver_shutdown_rx,
+            auth_challenge_tx,
+        );
+
+        assert!(futures::poll!(&mut receiver).is_pending());
+        assert!(closed.is_recorded());
+        let answered = answer.now_or_never().expect("the close answers it");
+        assert!(answered.unwrap().command.close_producer.is_some());
+
+        // A message the producer hands over later is answered too.
+        let (resolver, answer) = oneshot::channel();
+        registrations_tx
+            .unbounded_send(Register::Request {
+                key: RequestKey::ProducerSend {
+                    producer_id,
+                    sequence_id: 1,
+                },
+                resolver,
+            })
+            .unwrap();
+        assert!(futures::poll!(&mut receiver).is_pending());
+        let answered = answer.now_or_never().expect("the close answers it");
+        assert!(answered.unwrap().command.close_producer.is_some());
+    }
 
     #[tokio::test]
     #[cfg(any(

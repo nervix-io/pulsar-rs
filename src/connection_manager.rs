@@ -336,7 +336,7 @@ impl<Exe: Executor> ConnectionManager<Exe> {
             broker_url: format!("{}:{}", url.host_str().unwrap(), url.port().unwrap_or(6650)),
             proxy: false,
         };
-        manager.connect(broker_address).await?;
+        manager.get_connection(&broker_address).await?;
         Ok(manager)
     }
 
@@ -364,54 +364,52 @@ impl<Exe: Executor> ConnectionManager<Exe> {
     /// get an active Connection from a broker address
     ///
     /// creates a connection if not available
+    ///
+    /// There is one attempt at a time to connect to a broker. It runs in a task of its own and
+    /// answers every caller that waits for it, so a caller that is dropped while it waits leaves
+    /// the attempt, and the other callers, as they are.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn get_connection(
         &self,
         broker: &BrokerAddress,
     ) -> Result<Arc<Connection<Exe>>, ConnectionError> {
         trace!("Looking for connection to {}...", broker.url);
-        let rx = {
+        let (waiter, outcome) = oneshot::channel();
+        {
             let mut conns = self.connections.lock().await;
             match conns.get_mut(broker) {
-                None => {
-                    trace!("[] no connection for {}", broker.url);
-                    None
+                Some(ConnectionStatus::Connected { conn, last_used }) if conn.is_valid() => {
+                    trace!("[connected] returning valid connection for {}", broker.url);
+                    // Update last_used timestamp to prevent premature cleanup
+                    *last_used = Instant::now();
+                    return Ok(conn.clone());
                 }
-                Some(ConnectionStatus::Connected { conn, last_used }) => {
-                    if conn.is_valid() {
-                        trace!("[connected] returning valid connection for {}", broker.url);
-                        // Update last_used timestamp to prevent premature cleanup
-                        *last_used = Instant::now();
-                        return Ok(conn.clone());
-                    } else {
-                        warn!("[connected] invalid connection for {}", broker.url);
-                        None
-                    }
-                }
-                Some(ConnectionStatus::Connecting(ref mut v)) => {
-                    let (tx, rx) = oneshot::channel();
+                Some(ConnectionStatus::Connecting(waiters)) => {
                     debug!(
                         "[connecting...] existing pending connection to {}",
                         broker.url
                     );
-                    v.push(tx);
-                    Some(rx)
+                    waiters.push(waiter);
+                }
+                Some(ConnectionStatus::Connected { .. }) | None => {
+                    info!("No usable connection, creating new for {}", broker.url);
+                    // The attempt starts under the lock that announces it, so nothing can come
+                    // between the two.
+                    let manager = self.clone();
+                    let attempted = broker.clone();
+                    let attempt = async move { manager.connect(attempted).await };
+                    if self.executor.spawn(Box::pin(attempt)).is_err() {
+                        error!("the executor could not spawn the connection attempt");
+                        return Err(ConnectionError::Shutdown);
+                    }
+                    conns.insert(broker.clone(), ConnectionStatus::Connecting(vec![waiter]));
                 }
             }
-        };
+        }
 
-        match rx {
-            None => {
-                info!("No existing connection, creating new for {}", broker.url);
-                self.connect(broker.clone()).await
-            }
-            Some(rx) => match rx.await {
-                Ok(res) => {
-                    debug!("Connection found for {}", broker.url);
-                    res
-                }
-                Err(_) => Err(ConnectionError::Canceled),
-            },
+        match outcome.await {
+            Ok(connection) => connection,
+            Err(oneshot::Canceled) => Err(ConnectionError::Canceled),
         }
     }
 
@@ -420,33 +418,6 @@ impl<Exe: Executor> ConnectionManager<Exe> {
         &self,
         broker: &BrokerAddress,
     ) -> Result<Arc<Connection<Exe>>, ConnectionError> {
-        let rx = {
-            match self
-                .connections
-                .lock()
-                .await
-                .entry(broker.clone())
-                .or_insert_with(|| ConnectionStatus::Connecting(Vec::new()))
-            {
-                ConnectionStatus::Connecting(ref mut v) => {
-                    if v.is_empty() {
-                        None
-                    } else {
-                        let (tx, rx) = oneshot::channel();
-                        v.push(tx);
-                        Some(rx)
-                    }
-                }
-                ConnectionStatus::Connected { .. } => None,
-            }
-        };
-        if let Some(rx) = rx {
-            return match rx.await {
-                Ok(res) => res,
-                Err(_) => Err(ConnectionError::Canceled),
-            };
-        }
-
         let proxy_url = if broker.proxy {
             Some(broker.broker_url.clone())
         } else {
@@ -527,32 +498,50 @@ impl<Exe: Executor> ConnectionManager<Exe> {
         Ok(c)
     }
 
+    /// Connects to `broker` and answers every caller that waits for the connection.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    async fn connect(
-        &self,
-        broker: BrokerAddress,
-    ) -> Result<Arc<Connection<Exe>>, ConnectionError> {
-        let c = match self.connect_inner(&broker).await {
-            Err(e) => {
-                // the current ConnectionStatus is Connecting, containing
-                // notification channels for all the tasks waiting for the
-                // reconnection. If we delete this status, they will be
-                // notified that reconnection is canceled instead of getting
-                // stuck
-                if let Some(ConnectionStatus::Connecting(mut v)) =
-                    self.connections.lock().await.remove(&broker)
-                {
-                    for tx in v.drain(..) {
-                        // we cannot clone ConnectionError so we tell other
-                        // tasks that reconnection is canceled
-                        let _ = tx.send(Err(ConnectionError::Canceled));
-                    }
-                }
-
-                return Err(e);
-            }
-            Ok(c) => c,
+    async fn connect(&self, broker: BrokerAddress) {
+        let outcome = self.establish(&broker).await;
+        let mut conns = self.connections.lock().await;
+        let status = match &outcome {
+            Ok(conn) => conns.insert(
+                broker,
+                ConnectionStatus::Connected {
+                    conn: conn.clone(),
+                    last_used: Instant::now(),
+                },
+            ),
+            Err(_) => conns.remove(&broker),
         };
+        let Some(ConnectionStatus::Connecting(waiters)) = status else {
+            return;
+        };
+        match outcome {
+            Ok(conn) => {
+                for waiter in waiters {
+                    let _ = waiter.send(Ok(conn.clone()));
+                }
+            }
+            Err(error) => {
+                // A ConnectionError cannot be cloned, so the caller that has waited longest gets
+                // it, and the others learn that the attempt ended.
+                let mut error = Some(error);
+                let waiting = waiters.into_iter().filter(|waiter| !waiter.is_canceled());
+                for waiter in waiting {
+                    let error = error.take().unwrap_or(ConnectionError::Canceled);
+                    let _ = waiter.send(Err(error));
+                }
+            }
+        }
+    }
+
+    /// Connects to `broker` and keeps the connection alive.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    async fn establish(
+        &self,
+        broker: &BrokerAddress,
+    ) -> Result<Arc<Connection<Exe>>, ConnectionError> {
+        let c = self.connect_inner(broker).await?;
 
         let connection_id = c.id();
         let proxy_url = if broker.proxy {
@@ -607,28 +596,6 @@ impl<Exe: Executor> ConnectionManager<Exe> {
             error!("the executor could not spawn the keepalive future");
             return Err(ConnectionError::Shutdown);
         }
-
-        let old = self.connections.lock().await.insert(
-            broker,
-            ConnectionStatus::Connected {
-                conn: c.clone(),
-                last_used: Instant::now(),
-            },
-        );
-        match old {
-            Some(ConnectionStatus::Connecting(mut v)) => {
-                //info!("was in connecting state({} waiting)", v.len());
-                for tx in v.drain(..) {
-                    let _ = tx.send(Ok(c.clone()));
-                }
-            }
-            Some(ConnectionStatus::Connected { .. }) => {
-                info!("removing old connection");
-            }
-            None => {
-                debug!("setting up new connection");
-            }
-        };
 
         Ok(c)
     }
