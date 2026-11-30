@@ -14,6 +14,7 @@ use base64::Engine;
 use futures::{
     channel::{mpsc, oneshot},
     future::{self, try_join_all, Either},
+    stream::FuturesUnordered,
     task::{Context, Poll},
     Future, SinkExt, StreamExt,
 };
@@ -22,15 +23,15 @@ use rand::Rng;
 use crate::{
     client::SerializeMessage,
     compression::Compression,
-    connection::{Connection, SerialId},
-    error::{ConnectionError, ProducerError},
+    connection::{Connection, ProducerClosed, SerialId},
+    error::{ConnectionError, ProducerError, ServiceDiscoveryError},
     executor::Executor,
     message::{
         proto::{self, CommandSendReceipt, EncryptionKeys, Schema},
         BatchedMessage,
     },
     proto::CommandSuccess,
-    retry_op::retry_create_producer,
+    retry_op::{retry_create_producer, CreatedProducer},
     routing_policy::RoutingPolicy,
     BrokerAddress, Error, Pulsar,
 };
@@ -385,6 +386,43 @@ impl<Exe: Executor> Producer<Exe> {
         }
     }
 
+    /// whether a broker holds this producer's registration, so that a message is sent as it is
+    /// handed over
+    ///
+    /// A producer loses its registration when its connection ends and when the broker closes it, as
+    /// it does when it unloads the topic. A partitioned producer has one registration for each
+    /// partition and answers for the ones it still has: it is registered while any partition is.
+    ///
+    /// A batching producer registers itself again as it sends its batches, so it always answers
+    /// that it is registered.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub fn is_registered(&self) -> bool {
+        match &self.inner {
+            ProducerInner::Single(producer) => producer.is_registered(),
+            ProducerInner::Partitioned(partitioned) => partitioned
+                .producers
+                .iter()
+                .any(|producer| producer.is_registered()),
+        }
+    }
+
+    /// registers this producer again where it lost its registration
+    ///
+    /// The broker sees the same producer: it keeps its id, its name and the sequence of its
+    /// messages. A partitioned producer returns once any of its partitions is registered, and fails
+    /// once each partition's attempt failed. A message for a partition that is not registered yet
+    /// registers that partition, as it does without this call.
+    ///
+    /// A producer that is registered already is left as it is. Dropping the returned future leaves
+    /// what it had not registered yet to a later call.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub async fn reconnect(&mut self) -> Result<(), Error> {
+        match &mut self.inner {
+            ProducerInner::Single(producer) => producer.reconnect().await,
+            ProducerInner::Partitioned(partitioned) => partitioned.reconnect().await,
+        }
+    }
+
     /// Sends a message
     ///
     /// this function returns a `SendFuture` because the receipt can come long after
@@ -538,6 +576,38 @@ struct PartitionedProducer<Exe: Executor> {
 
 impl<Exe: Executor> PartitionedProducer<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    async fn reconnect(&mut self) -> Result<(), Error> {
+        let mut attempts: FuturesUnordered<_> = self
+            .producers
+            .iter_mut()
+            .map(|producer| producer.reconnect())
+            .collect();
+        let mut failure = None;
+        while let Some(attempt) = attempts.next().await {
+            let Err(error) = attempt else {
+                return Ok(());
+            };
+            // Partitions that wait for the same connection share its attempt, and only one of them
+            // gets the error the attempt ended with.
+            let tells_nothing = matches!(
+                error,
+                Error::Connection(ConnectionError::Canceled)
+                    | Error::ServiceDiscovery(ServiceDiscoveryError::Connection(
+                        ConnectionError::Canceled
+                    ))
+            );
+            if failure.is_none() || !tells_nothing {
+                failure = Some(error);
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            // A topic has a partition, so one of the attempts above ended.
+            None => Ok(()),
+        }
+    }
+
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn get_next_round_robin_producer(&mut self) -> &mut TopicProducer<Exe> {
         let amount_of_producers = self.producers.len();
         self.last_used_producer_index += 1;
@@ -579,10 +649,28 @@ impl<Exe: Executor> PartitionedProducer<Exe> {
     }
 }
 
+/// The registration a broker took of a producer.
+#[derive(Clone)]
+struct Registration<Exe: Executor> {
+    /// the connection the broker took it on, which is the one the producer sends on
+    connection: Arc<Connection<Exe>>,
+    /// whether the broker closed the producer on `connection`
+    closed: ProducerClosed,
+}
+
+impl<Exe: Executor> Registration<Exe> {
+    /// Whether the broker still holds it. A send whose receipt did not come in time ends the use of
+    /// its connection, although the connection can still be open.
+    fn is_held(&self) -> bool {
+        self.connection.is_valid() && !self.closed.is_recorded()
+    }
+}
+
 /// a producer is used to publish messages on a topic
 struct TopicProducer<Exe: Executor> {
     client: Pulsar<Exe>,
-    connection: Arc<Connection<Exe>>,
+    /// absent while the producer lost one registration and no broker took another
+    registration: Option<Registration<Exe>>,
     id: ProducerId,
     name: ProducerName,
     topic: String,
@@ -622,23 +710,18 @@ impl<Exe: Executor> TopicProducer<Exe> {
 
         let topic = topic.clone();
         let compression = options.compression.clone();
-        let mut connection = client.manager.get_connection(&addr).await?;
-
-        let (producer_name, schema_version) = retry_create_producer(
-            &client,
-            &mut connection,
-            addr,
-            &topic,
-            producer_id,
-            name,
-            &options,
-        )
-        .await?;
+        let CreatedProducer {
+            connection,
+            closed,
+            name: producer_name,
+            schema_version,
+        } = retry_create_producer(&client, addr, &topic, producer_id, name, &options).await?;
+        let registration = Some(Registration { connection, closed });
 
         if !options.enabled_batching() {
             return Ok(TopicProducer {
                 client,
-                connection,
+                registration,
                 id: producer_id,
                 name: producer_name,
                 topic,
@@ -678,7 +761,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
             batch_receiver,
             close_sender,
             client.clone(),
-            connection.clone(),
+            registration.clone(),
             topic.clone(),
             producer_id,
             producer_name.clone(),
@@ -689,7 +772,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
 
         Ok(TopicProducer {
             client,
-            connection,
+            registration,
             id: producer_id,
             name: producer_name,
             topic,
@@ -714,9 +797,39 @@ impl<Exe: Executor> TopicProducer<Exe> {
         &self.options
     }
 
+    /// A batching producer's send loop owns the registration it sends under, and registers the
+    /// producer again when it next sends.
+    fn is_registered(&self) -> bool {
+        self.options.enabled_batching()
+            || self
+                .registration
+                .as_ref()
+                .is_some_and(|registration| registration.is_held())
+    }
+
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    async fn reconnect(&mut self) -> Result<(), Error> {
+        if self.is_registered() {
+            return Ok(());
+        }
+        register_again(
+            &self.client,
+            &self.topic,
+            &mut self.registration,
+            self.id,
+            &self.name,
+            &self.options,
+            &mut self.schema_version,
+        )
+        .await
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn check_connection(&self) -> Result<(), Error> {
-        self.connection.sender().send_ping().await?;
+        let Some(registration) = &self.registration else {
+            return Err(ConnectionError::Disconnected.into());
+        };
+        registration.connection.sender().send_ping().await?;
         Ok(())
     }
 
@@ -791,7 +904,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
                 let fut = send_message(
                     &self.client,
                     &self.topic,
-                    &mut self.connection,
+                    &mut self.registration,
                     compressed_message,
                     self.id,
                     &self.name,
@@ -815,7 +928,14 @@ impl<Exe: Executor> TopicProducer<Exe> {
     async fn close(&mut self) -> Result<(), Error> {
         match self.batch.take() {
             None => {
-                self.connection.sender().close_producer(self.id).await?;
+                // No broker holds a producer without a registration, so it has nothing to close.
+                if let Some(registration) = &self.registration {
+                    registration
+                        .connection
+                        .sender()
+                        .close_producer(self.id)
+                        .await?;
+                }
             }
             Some(mut batch) if self.options.enabled_batching() => {
                 batch.msg_sender.close_channel();
@@ -900,7 +1020,7 @@ fn compress_message(
 async fn send_message<Exe>(
     client: &Pulsar<Exe>,
     topic: &String,
-    connection: &mut Arc<Connection<Exe>>,
+    registration: &mut Option<Registration<Exe>>,
     message: ProducerMessage,
     producer_id: ProducerId,
     producer_name: &ProducerName,
@@ -912,19 +1032,15 @@ where
     Exe: Executor,
 {
     loop {
-        // If a previous send timed out waiting for a receipt, the connection
-        // is poisoned (error flag set) but the underlying TCP channel may
-        // still be open.  Detect this early and fall through to reconnection
-        // instead of sending into a black hole that will time out again.
-        if !connection.is_valid() {
-            warn!(
-                "send_message: connection {} is no longer valid, reconnecting producer for topic: {}",
-                connection.id(),
-                topic
-            );
-            // fall through to reconnection below
-        } else {
-            match connection
+        // The broker answers no message of a producer it holds no registration of, on whatever
+        // connection the message arrives, so a producer that lost its own registers before it
+        // sends.
+        let held = registration
+            .as_ref()
+            .filter(|registration| registration.is_held());
+        if let Some(held) = held {
+            match held
+                .connection
                 .sender()
                 .send(
                     producer_id,
@@ -965,49 +1081,92 @@ where
             }
         }
 
-        error!(
-            "send_message: connection {} disconnected, reconnecting producer for topic: {}",
-            connection.id(),
-            topic
-        );
-
-        if let Err(e) = connection.sender().close_producer(producer_id).await {
-            error!(
-                "could not close producer {:?}({}) for topic {}: {:?}",
-                producer_name, producer_id, topic, e
-            );
-        }
-
-        let broker_address = client.lookup_topic(topic).await?;
-
-        let (_producer_name, new_schema_version) = retry_create_producer(
+        register_again(
             client,
-            connection,
-            broker_address,
             topic,
+            registration,
             producer_id,
-            Some(producer_name.clone()),
+            producer_name,
             options,
+            schema_version,
         )
         .await?;
-
-        // Update the producer-level schema_version for future messages.
-        // The in-flight message keeps its original schema_version: it was
-        // set before entering send_message and matches the schema used to
-        // serialize its payload.
-        *schema_version = new_schema_version;
     }
+}
+
+/// Registers a producer that lost its registration, under the id and the name it had.
+///
+/// `registration` holds one only once the broker took it, so a producer the broker refuses to take
+/// back, or whose attempt is dropped, keeps knowing that it has none.
+#[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+async fn register_again<Exe>(
+    client: &Pulsar<Exe>,
+    topic: &String,
+    registration: &mut Option<Registration<Exe>>,
+    producer_id: ProducerId,
+    producer_name: &ProducerName,
+    options: &ProducerOptions,
+    schema_version: &mut Option<Vec<u8>>,
+) -> Result<(), Error>
+where
+    Exe: Executor,
+{
+    if let Some(lost) = registration.take() {
+        warn!(
+            "producer {:?}({}) lost its registration on connection {} for topic: {}",
+            producer_name,
+            producer_id,
+            lost.connection.id(),
+            topic
+        );
+        // A connection that is no longer used can still be open, and a broker that still holds the
+        // producer there refuses it on another connection.
+        if !lost.closed.is_recorded() {
+            if let Err(e) = lost.connection.sender().close_producer(producer_id).await {
+                warn!(
+                    "could not close producer {:?}({}) for topic {}: {:?}",
+                    producer_name, producer_id, topic, e
+                );
+            }
+        }
+    }
+
+    let broker_address = client.lookup_topic(topic).await?;
+
+    let created = retry_create_producer(
+        client,
+        broker_address,
+        topic,
+        producer_id,
+        Some(producer_name.clone()),
+        options,
+    )
+    .await?;
+
+    *registration = Some(Registration {
+        connection: created.connection,
+        closed: created.closed,
+    });
+    // Update the producer-level schema_version for future messages.
+    // The in-flight message keeps its original schema_version: it was
+    // set before entering send_message and matches the schema used to
+    // serialize its payload.
+    *schema_version = created.schema_version;
+    Ok(())
 }
 
 impl<Exe: Executor> std::ops::Drop for TopicProducer<Exe> {
     fn drop(&mut self) {
-        let conn = self.connection.clone();
-        let id = self.id;
-        let name = self.name.clone();
-        let topic = self.topic.clone();
         if let Some(mut batch) = self.batch.take() {
             batch.msg_sender.close_channel();
         }
+        let Some(registration) = self.registration.take() else {
+            return;
+        };
+        let conn = registration.connection;
+        let id = self.id;
+        let name = self.name.clone();
+        let topic = self.topic.clone();
         let _ = self.client.executor.spawn(Box::pin(async move {
             if let Err(e) = conn.sender().close_producer(id).await {
                 error!(
@@ -1247,7 +1406,7 @@ async fn message_send_loop<Exe>(
     mut msg_receiver: mpsc::Receiver<Vec<BatchItem>>,
     close_sender: oneshot::Sender<Result<CommandSuccess, ConnectionError>>,
     client: Pulsar<Exe>,
-    mut connection: Arc<Connection<Exe>>,
+    mut registration: Option<Registration<Exe>>,
     topic: String,
     producer_id: ProducerId,
     producer_name: ProducerName,
@@ -1314,7 +1473,7 @@ async fn message_send_loop<Exe>(
                     send_message(
                         &client,
                         &topic,
-                        &mut connection,
+                        &mut registration,
                         compressed_message,
                         producer_id,
                         &producer_name,
@@ -1350,7 +1509,17 @@ async fn message_send_loop<Exe>(
             }
             None => {
                 debug!("producer {producer_id} message_send_loop: channel closed, exiting");
-                let close_result = connection.sender().close_producer(producer_id).await;
+                let close_result = match &registration {
+                    Some(registration) => {
+                        registration
+                            .connection
+                            .sender()
+                            .close_producer(producer_id)
+                            .await
+                    }
+                    // No broker holds a producer without a registration.
+                    None => Ok(CommandSuccess::default()),
+                };
                 let _ = close_sender.send(close_result).inspect_err(|e| {
                     warn!(
                         "{producer_id} could not notify the message_send_loop is closed: {:?}, the producer might be dropped without closing",
@@ -1537,6 +1706,17 @@ pub(crate) fn partition_key_from_bytes(key: &[u8]) -> (String, bool) {
 pub(crate) fn utf8_partition_key(key: impl Into<String>) -> (String, bool) {
     (key.into(), false)
 }
+
+#[cfg(all(
+    test,
+    any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    )
+))]
+#[path = "producer_registration_tests.rs"]
+mod registration_tests;
 
 #[cfg(test)]
 mod tests {

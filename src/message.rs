@@ -71,10 +71,6 @@ impl Message {
                 ..
             }
             | BaseCommand {
-                close_producer: Some(CommandCloseProducer { request_id, .. }),
-                ..
-            }
-            | BaseCommand {
                 success: Some(CommandSuccess { request_id, .. }),
                 ..
             }
@@ -193,6 +189,12 @@ impl Message {
             } => Some(RequestKey::CloseConsumer {
                 consumer_id: *consumer_id,
                 request_id: *request_id,
+            }),
+            BaseCommand {
+                close_producer: Some(CommandCloseProducer { producer_id, .. }),
+                ..
+            } => Some(RequestKey::CloseProducer {
+                producer_id: *producer_id,
             }),
             BaseCommand {
                 auth_challenge: Some(CommandAuthChallenge { .. }),
