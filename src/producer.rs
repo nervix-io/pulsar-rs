@@ -1137,11 +1137,26 @@ where
         // A connection that is no longer used can still be open, and a broker that still holds the
         // producer there refuses it on another connection.
         if !lost.closed.is_recorded() {
-            if let Err(e) = lost.connection.sender().close_producer(producer_id).await {
+            if lost.connection.is_valid() {
+                if let Err(e) = lost.connection.sender().close_producer(producer_id).await {
+                    warn!(
+                        "could not close producer {:?}({}) for topic {}: {:?}",
+                        producer_name, producer_id, topic, e
+                    );
+                }
+            } else {
+                // The driver stopped using this connection after a request went unanswered, so a
+                // close sent there could wait as long for its answer. Ending the connection makes
+                // the broker let go of the producer without one. A broker that has not seen the
+                // end yet refuses the next registration, and its caller decides when to ask again.
                 warn!(
-                    "could not close producer {:?}({}) for topic {}: {:?}",
-                    producer_name, producer_id, topic, e
+                    "ending connection {} that producer {:?}({}) lost its registration on, for topic {}",
+                    lost.connection.id(),
+                    producer_name,
+                    producer_id,
+                    topic
                 );
+                lost.connection.sender().end();
             }
         }
     }

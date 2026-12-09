@@ -423,7 +423,11 @@ pub struct ConnectionSender<Exe: Executor> {
     data_tx: async_channel::Sender<Message>,
     control_tx: async_channel::Sender<Message>,
     registrations: mpsc::UnboundedSender<Register>,
-    receiver_shutdown: Option<oneshot::Sender<()>>,
+    /// Stops the receiver. Taken once, by [`ConnectionSender::end`] or when the connection drops.
+    receiver_shutdown: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    /// Stops the writer, even while the peer takes no more bytes. Taken once, by
+    /// [`ConnectionSender::end`].
+    writer_end: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     request_id: SerialId,
     error: SharedError,
     executor: Arc<Exe>,
@@ -441,6 +445,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         control_tx: async_channel::Sender<Message>,
         registrations: mpsc::UnboundedSender<Register>,
         receiver_shutdown: oneshot::Sender<()>,
+        writer_end: oneshot::Sender<()>,
         request_id: SerialId,
         error: SharedError,
         executor: Arc<Exe>,
@@ -452,7 +457,8 @@ impl<Exe: Executor> ConnectionSender<Exe> {
             data_tx,
             control_tx,
             registrations,
-            receiver_shutdown: Some(receiver_shutdown),
+            receiver_shutdown: std::sync::Mutex::new(Some(receiver_shutdown)),
+            writer_end: std::sync::Mutex::new(Some(writer_end)),
             request_id,
             error,
             executor,
@@ -466,6 +472,23 @@ impl<Exe: Executor> ConnectionSender<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn max_message_size(&self) -> Option<u32> {
         self.max_message_size
+    }
+
+    /// Ends the connection at once. Its receiver and its writer stop, the writer even while the
+    /// peer takes no more bytes, and the socket closes, so the broker lets go of every producer
+    /// and consumer it held on it. A request still waiting for its answer fails as disconnected,
+    /// and the connection is no longer valid.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub fn end(&self) {
+        if !self.error.is_set() {
+            self.error.set(ConnectionError::Disconnected);
+        }
+        if let Some(end) = take_signal(&self.writer_end) {
+            let _ = end.send(());
+        }
+        if let Some(shutdown) = take_signal(&self.receiver_shutdown) {
+            let _ = shutdown.send(());
+        }
     }
 
     /// Refuses a message the broker announced it does not accept, before it is written.
@@ -1504,7 +1527,7 @@ impl<Exe: Executor> Connection<Exe> {
             .max_message_size
             .and_then(|size| u32::try_from(size).ok());
 
-        let (mut sink, stream) = stream.split();
+        let (sink, stream) = stream.split();
         // Data plane: bounded so that producer Send commands experience natural
         // backpressure when the broker can't keep up.
         let (data_tx, data_rx) = async_channel::bounded(outbound_channel_size);
@@ -1534,28 +1557,14 @@ impl<Exe: Executor> Connection<Exe> {
             return Err(ConnectionError::Shutdown);
         }
 
-        let err = error.clone();
-        let res = executor.spawn(Box::pin(async move {
-            loop {
-                // Drain the control plane ahead of the data plane so that broker
-                // keepalive pongs and other RPCs are flushed promptly even when
-                // producer fan-in has saturated the data channel.
-                let msg = futures::select_biased! {
-                    msg = control_rx.recv().fuse() => match msg {
-                        Ok(msg) => msg,
-                        Err(_) => break,
-                    },
-                    msg = data_rx.recv().fuse() => match msg {
-                        Ok(msg) => msg,
-                        Err(_) => break,
-                    },
-                };
-                if let Err(e) = sink.send(msg).await {
-                    err.set(e);
-                    break;
-                }
-            }
-        }));
+        let (writer_end_tx, writer_end_rx) = oneshot::channel();
+        let res = executor.spawn(Box::pin(write_until_ended(
+            sink,
+            control_rx,
+            data_rx,
+            writer_end_rx,
+            error.clone(),
+        )));
         if res.is_err() {
             error!("the executor could not spawn the Receiver future");
             return Err(ConnectionError::Shutdown);
@@ -1593,6 +1602,7 @@ impl<Exe: Executor> Connection<Exe> {
             control_tx,
             registrations_tx,
             receiver_shutdown_tx,
+            writer_end_tx,
             SerialId::new(),
             error,
             executor.clone(),
@@ -1634,8 +1644,76 @@ impl<Exe: Executor> Drop for Connection<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn drop(&mut self) {
         debug!("dropping connection {} for {}", self.id, self.url);
-        if let Some(shutdown) = self.sender.receiver_shutdown.take() {
+        if let Some(shutdown) = take_signal(&self.sender.receiver_shutdown) {
             let _ = shutdown.send(());
+        }
+    }
+}
+
+/// Takes a signal that is sent at most once, also after a thread panicked while holding it.
+fn take_signal(
+    signal: &std::sync::Mutex<Option<oneshot::Sender<()>>>,
+) -> Option<oneshot::Sender<()>> {
+    signal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+/// Writes what the control and data planes queue for the peer, the control plane first, until a
+/// plane is closed with nothing left in it, a write fails, or [`ConnectionSender::end`] ends the
+/// connection.
+///
+/// An end stops even a write the peer does not take, so the socket can close. A connection that
+/// drops without being ended keeps writing what was queued before it dropped.
+async fn write_until_ended<S>(
+    mut sink: S,
+    control_rx: async_channel::Receiver<Message>,
+    data_rx: async_channel::Receiver<Message>,
+    end: oneshot::Receiver<()>,
+    error: SharedError,
+) where
+    S: Sink<Message, Error = ConnectionError> + Unpin,
+{
+    // A sender dropped without ending completes this as canceled, which leaves it terminated, so
+    // the selections below poll it no more.
+    let mut end = end.fuse();
+    loop {
+        // Drain the control plane ahead of the data plane so that broker
+        // keepalive pongs and other RPCs are flushed promptly even when
+        // producer fan-in has saturated the data channel.
+        let msg = futures::select_biased! {
+            ended = end => {
+                if ended.is_ok() {
+                    break;
+                }
+                continue;
+            }
+            msg = control_rx.recv().fuse() => match msg {
+                Ok(msg) => msg,
+                Err(_) => break,
+            },
+            msg = data_rx.recv().fuse() => match msg {
+                Ok(msg) => msg,
+                Err(_) => break,
+            },
+        };
+        let mut write = sink.send(msg).fuse();
+        let written = loop {
+            futures::select_biased! {
+                ended = end => if ended.is_ok() {
+                    break None;
+                },
+                written = write => break Some(written),
+            }
+        };
+        match written {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                error.set(e);
+                break;
+            }
+            None => break,
         }
     }
 }
@@ -2127,7 +2205,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        messages, Connection, ConnectionSender, ProducerClosed, Receiver, Register, RequestKey,
+        messages, write_until_ended, Connection, ConnectionSender, ProducerClosed, Receiver,
+        Register, RequestKey,
     };
     #[cfg(any(
         feature = "tokio-runtime",
@@ -2676,6 +2755,126 @@ mod tests {
         assert!(
             !sender.error.is_set(),
             "a refused message leaves the connection usable"
+        );
+    }
+
+    /// A peer that takes no more bytes: every write waits for it.
+    struct StalledPeer;
+
+    impl futures::Sink<Message> for StalledPeer {
+        type Error = ConnectionError;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[test]
+    fn an_ended_writer_stops_while_its_peer_takes_nothing() {
+        futures::executor::block_on(async {
+            let (control_tx, control_rx) = async_channel::unbounded();
+            let (_data_tx, data_rx) = async_channel::bounded(1);
+            let (end_tx, end_rx) = oneshot::channel();
+            let writer =
+                write_until_ended(StalledPeer, control_rx, data_rx, end_rx, SharedError::new());
+            futures::pin_mut!(writer);
+            control_tx.try_send(messages::ping()).unwrap();
+            assert!(
+                futures::poll!(&mut writer).is_pending(),
+                "the peer takes nothing, so the write waits"
+            );
+
+            end_tx.send(()).unwrap();
+
+            assert!(
+                futures::poll!(&mut writer).is_ready(),
+                "the end stops the waiting write"
+            );
+        });
+    }
+
+    #[test]
+    fn a_writer_whose_connection_drops_without_an_end_writes_what_was_queued() {
+        futures::executor::block_on(async {
+            let (control_tx, control_rx) = async_channel::unbounded();
+            let (_data_tx, data_rx) = async_channel::bounded(1);
+            let (end_tx, end_rx) = oneshot::channel::<()>();
+            let (written_tx, written_rx) = mpsc::unbounded::<Message>();
+            control_tx.try_send(messages::ping()).unwrap();
+            control_tx.try_send(messages::pong()).unwrap();
+            drop(end_tx);
+            drop(control_tx);
+
+            write_until_ended(
+                written_tx.sink_map_err(|_| ConnectionError::Disconnected),
+                control_rx,
+                data_rx,
+                end_rx,
+                SharedError::new(),
+            )
+            .await;
+
+            let written: Vec<Message> = written_rx.collect().await;
+            assert_eq!(written.len(), 2, "both queued messages are written");
+            assert!(written[0].command.ping.is_some());
+            assert!(written[1].command.pong.is_some());
+        });
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn an_ended_connection_closes_its_socket_and_fails_the_request_it_holds() {
+        let (sender, mut server_stream) = connect_to_server(CommandConnected::default()).await;
+        let close = sender.close_producer(7);
+        futures::pin_mut!(close);
+        assert!(futures::poll!(&mut close).is_pending());
+        let written = server_stream.next().await.unwrap().unwrap();
+        assert!(written.command.close_producer.is_some());
+
+        sender.end();
+
+        match tokio::time::timeout(Duration::from_secs(5), close).await {
+            Ok(Err(ConnectionError::Disconnected)) => {}
+            Ok(other) => {
+                panic!("expected the waiting close to fail as disconnected, got {other:?}")
+            }
+            Err(_) => panic!("the waiting close was still waiting"),
+        }
+        assert!(
+            sender.error.is_set(),
+            "an ended connection is no longer valid"
+        );
+        let read = tokio::time::timeout(Duration::from_secs(5), server_stream.next())
+            .await
+            .expect("the broker sees the socket close");
+        assert!(
+            read.is_none_or(|read| read.is_err()),
+            "nothing follows the end of the connection"
         );
     }
 }
