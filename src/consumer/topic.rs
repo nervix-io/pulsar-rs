@@ -256,10 +256,12 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
             ))
             .await?;
         self.await_engine_answer(async move {
+            // An engine that ended before it took the acknowledgement drops it unanswered.
             let answer = receipt
                 .await
-                .map_err(|oneshot::Canceled| ConnectionError::Disconnected)??;
-            answer.await
+                .map_err(|oneshot::Canceled| ConsumerError::Closed)?
+                .map_err(ConsumerError::Connection)?;
+            answer.await.map_err(ConsumerError::Connection)
         })
         .await
     }
@@ -284,9 +286,11 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
             .send(EngineMessage::Nack(msg_id, outcome_tx))
             .await?;
         self.await_engine_answer(async move {
+            // An engine that ended before it took the request drops it unanswered.
             outcome
                 .await
-                .map_err(|oneshot::Canceled| ConnectionError::Disconnected)?
+                .map_err(|oneshot::Canceled| ConsumerError::Closed)?
+                .map_err(ConsumerError::Connection)
         })
         .await
     }
@@ -296,13 +300,13 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn await_engine_answer(
         &self,
-        answer: impl Future<Output = Result<(), ConnectionError>>,
+        answer: impl Future<Output = Result<(), ConsumerError>>,
     ) -> Result<(), ConsumerError> {
         let deadline = self.executor.delay(self.operation_timeout);
         pin_mut!(answer);
         pin_mut!(deadline);
         match select(answer, deadline).await {
-            Either::Left((answered, _)) => answered.map_err(ConsumerError::Connection),
+            Either::Left((answered, _)) => answered,
             Either::Right(_) => Err(ConsumerError::Connection(ConnectionError::Io(
                 io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -418,5 +422,63 @@ impl<T: DeserializeMessage, Exe: Executor> Stream for TopicConsumer<T, Exe> {
                 Poll::Ready(Some(Err(e)))
             }
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "tokio-runtime", feature = "tokio-rustls-runtime")))]
+mod tests {
+    use std::{marker::PhantomData, sync::Arc, time::Duration};
+
+    use futures::{channel::mpsc, StreamExt};
+
+    use super::TopicConsumer;
+    use crate::{
+        consumer::{config::ConsumerConfig, options::ConsumerOptions},
+        error::ConsumerError,
+        message::proto::MessageIdData,
+        TokioExecutor,
+    };
+
+    /// An engine that ends before it took a request drops the request unanswered, and the consumer
+    /// answers its caller that it is closed: nothing will send what it asked for.
+    #[tokio::test]
+    async fn a_request_an_ended_engine_never_took_finds_its_consumer_closed() {
+        let (engine_tx, mut engine_rx) = mpsc::unbounded();
+        let (_messages_tx, messages) = mpsc::channel(1);
+        let mut consumer = TopicConsumer::<Vec<u8>, TokioExecutor> {
+            consumer_id: 1,
+            config: ConsumerConfig {
+                options: ConsumerOptions {
+                    ack_receipt_enabled: true,
+                    ..ConsumerOptions::default()
+                },
+                ..ConsumerConfig::default()
+            },
+            topic: "persistent://public/default/ended".to_owned(),
+            messages: Box::pin(messages),
+            engine_tx,
+            executor: Arc::new(TokioExecutor),
+            operation_timeout: Duration::from_secs(10),
+            data_type: PhantomData,
+            dead_letter_policy: None,
+            last_message_received: None,
+            messages_received: 0,
+        };
+        tokio::spawn(async move {
+            while let Some(request) = engine_rx.next().await {
+                drop(request);
+            }
+        });
+
+        let acknowledged = consumer.ack_with_ids(vec![MessageIdData::default()]).await;
+        assert!(
+            matches!(acknowledged, Err(ConsumerError::Closed)),
+            "{acknowledged:?}"
+        );
+        let negatively_acknowledged = consumer.nack_with_id(MessageIdData::default()).await;
+        assert!(
+            matches!(negatively_acknowledged, Err(ConsumerError::Closed)),
+            "{negatively_acknowledged:?}"
+        );
     }
 }
