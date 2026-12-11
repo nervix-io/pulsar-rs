@@ -590,19 +590,49 @@ impl SharedError {
         self.error_set.load(Ordering::Relaxed)
     }
 
+    /// Takes the connection's failure. A refused frame is not taken: it ended the connection for
+    /// good, so it stays the connection's failure and each caller receives it.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn remove(&self) -> Option<ConnectionError> {
         let mut lock = self.error.lock().unwrap();
+        if let Some(refusal) = Self::refusal_in(&lock) {
+            return Some(refusal);
+        }
         let error = lock.take();
         self.error_set.store(false, Ordering::Release);
         error
     }
 
+    /// Records `error` as the connection's failure, unless the connection refused a frame: that
+    /// refusal stays its failure, whatever failed after it.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn set(&self, error: ConnectionError) {
         let mut lock = self.error.lock().unwrap();
-        *lock = Some(error);
+        if Self::refusal_in(&lock).is_none() {
+            *lock = Some(error);
+        }
         self.error_set.store(true, Ordering::Release);
+    }
+
+    /// What a request reports when the connection can no longer carry it: the refused frame that
+    /// ended the connection, or a disconnection.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub fn disconnection(&self) -> ConnectionError {
+        let lock = self.error.lock().unwrap();
+        Self::refusal_in(&lock).unwrap_or(ConnectionError::Disconnected)
+    }
+
+    fn refusal_in(error: &Option<ConnectionError>) -> Option<ConnectionError> {
+        match error {
+            Some(ConnectionError::FrameTooLarge {
+                size,
+                max_frame_size,
+            }) => Some(ConnectionError::FrameTooLarge {
+                size: *size,
+                max_frame_size: *max_frame_size,
+            }),
+            _ => None,
+        }
     }
 }
 

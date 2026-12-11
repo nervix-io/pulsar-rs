@@ -750,7 +750,8 @@ impl<Exe: Executor> ConnectionSender<Exe> {
     ) -> Result<(), ConnectionError> {
         self.control_tx
             .send(messages::flow(consumer_id, message_permits))
-            .await?;
+            .await
+            .map_err(|_| self.error.disconnection())?;
         Ok(())
     }
 
@@ -763,7 +764,8 @@ impl<Exe: Executor> ConnectionSender<Exe> {
     ) -> Result<(), ConnectionError> {
         self.control_tx
             .send(messages::ack(consumer_id, message_ids, cumulative, None))
-            .await?;
+            .await
+            .map_err(|_| self.error.disconnection())?;
         Ok(())
     }
 
@@ -812,7 +814,8 @@ impl<Exe: Executor> ConnectionSender<Exe> {
                 consumer_id,
                 message_ids,
             ))
-            .await?;
+            .await
+            .map_err(|_| self.error.disconnection())?;
         Ok(())
     }
 
@@ -925,7 +928,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
                         k
                     );
                     error.set(ConnectionError::Disconnected);
-                    ConnectionError::Disconnected
+                    error.disconnection()
                 })
                 .map(move |message: Message| {
                     trace!("received message(key = {:?}): {:?}", k, message);
@@ -940,7 +943,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
                     "connection {} disconnected when sending the Request: {}",
                     self.connection_id, e
                 );
-                ConnectionError::Disconnected
+                self.error.disconnection()
             })?;
         match via {
             SendChannel::Control => {
@@ -949,7 +952,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
                         "connection {} disconnected when sending the message: {}",
                         self.connection_id, e
                     );
-                    ConnectionError::Disconnected
+                    self.error.disconnection()
                 })?;
             }
             SendChannel::DataBlocking => {
@@ -958,7 +961,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
                         "connection {} disconnected when sending the message: {}",
                         self.connection_id, e
                     );
-                    ConnectionError::Disconnected
+                    self.error.disconnection()
                 })?;
             }
             SendChannel::DataTrySend => {
@@ -970,7 +973,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
                             "connection {} disconnected when sending the message: {}",
                             self.connection_id, e
                         );
-                        ConnectionError::Disconnected
+                        self.error.disconnection()
                     }
                 })?;
             }
@@ -2666,6 +2669,82 @@ mod tests {
             message_with_payload(payload_len),
         );
         prost::Message::encoded_len(&message.payload.unwrap().metadata)
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_connection_that_refused_a_frame_answers_every_later_request_with_the_refusal() {
+        let max_message_size: u32 = 256;
+        let max_frame_size = max_message_size as usize + MESSAGE_SIZE_FRAME_PADDING as usize;
+        let refused = |error: &ConnectionError| {
+            matches!(
+                error,
+                ConnectionError::FrameTooLarge { max_frame_size: max, .. } if *max == max_frame_size
+            )
+        };
+        let (sender, mut server_stream) = connect_to_server(CommandConnected {
+            max_message_size: Some(max_message_size as i32),
+            ..Default::default()
+        })
+        .await;
+        server_stream
+            .send(Message {
+                command: BaseCommand {
+                    r#type: CommandType::Message as i32,
+                    message: Some(CommandMessage {
+                        consumer_id: 1,
+                        message_id: MessageIdData {
+                            ledger_id: 1,
+                            entry_id: 1,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                payload: Some(Payload {
+                    metadata: Metadata {
+                        producer_name: "producer".to_string(),
+                        ..Default::default()
+                    },
+                    data: vec![b'x'; 20 * 1024],
+                }),
+            })
+            .await
+            .unwrap();
+
+        // Once the connection stopped reading, a request that waits for the broker's answer fails
+        // with the refusal, not a disconnection, so an acknowledgement names why it cannot be
+        // confirmed.
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Err(error) = sender
+                    .send_ack_with_receipt(1, vec![MessageIdData::default()], false)
+                    .await
+                {
+                    return error;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the connection stops reading on the oversized frame");
+        assert!(refused(&error), "{error:?}");
+
+        // A failure after the refusal does not replace it, and taking it leaves it in place.
+        sender.error.set(ConnectionError::Disconnected);
+        for _ in 0..2 {
+            let error = sender
+                .error
+                .remove()
+                .expect("the refusal stays the connection's error");
+            assert!(refused(&error), "{error:?}");
+        }
+        assert!(sender.error.is_set());
     }
 
     #[tokio::test]
