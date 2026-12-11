@@ -1,5 +1,12 @@
 //! low level structures used to send and process raw messages
-use std::{convert::TryFrom, io::Cursor};
+use std::{
+    convert::TryFrom,
+    io::Cursor,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 use bytes::{Buf, BufMut, BytesMut};
 use nom::{
@@ -229,8 +236,88 @@ impl Message {
     }
 }
 
+/// The maximum message size a broker accepts when it announces none: the Pulsar protocol's
+/// default, as the broker's `maxMessageSize` and the official Java client's
+/// `Commands.DEFAULT_MAX_MESSAGE_SIZE`.
+pub const DEFAULT_MAX_MESSAGE_SIZE: u32 = 5 * 1024 * 1024;
+
+/// What a frame may carry beyond its message: its size fields, its command and the message's
+/// metadata. The official Java client allows the same room, as
+/// `Commands.MESSAGE_SIZE_FRAME_PADDING`.
+pub const MESSAGE_SIZE_FRAME_PADDING: u32 = 10 * 1024;
+
+/// The largest frame a connection's decoder accepts, counting the frame's four-byte total size.
+///
+/// It starts at the frame of [`DEFAULT_MAX_MESSAGE_SIZE`]. Once the broker answers the
+/// connection, the connection sets it from the maximum message size the broker announces, if it
+/// announces one, as the official Java client does. A broker sends no larger frame, so a larger
+/// one, from a broken broker or a tampered link, is refused before it is read whole.
+#[derive(Clone, Debug)]
+pub struct FrameLimit(Arc<AtomicUsize>);
+
+impl FrameLimit {
+    /// The limit for a broker whose maximum message size is `max_message_size`.
+    pub fn for_max_message_size(max_message_size: u32) -> Self {
+        Self(Arc::new(AtomicUsize::new(Self::frame_size(
+            max_message_size,
+        ))))
+    }
+
+    /// Sets the limit from the maximum message size the broker announced.
+    pub fn set_max_message_size(&self, max_message_size: u32) {
+        self.0
+            .store(Self::frame_size(max_message_size), Ordering::Relaxed);
+    }
+
+    /// The largest frame accepted, in bytes, counting its four-byte total size.
+    pub fn max_frame_size(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn frame_size(max_message_size: u32) -> usize {
+        (max_message_size as usize).saturating_add(MESSAGE_SIZE_FRAME_PADDING as usize)
+    }
+}
+
+impl Default for FrameLimit {
+    fn default() -> Self {
+        Self::for_max_message_size(DEFAULT_MAX_MESSAGE_SIZE)
+    }
+}
+
 /// tokio and async-std codec for Pulsar messages
-pub struct Codec;
+///
+/// Its decoder refuses a frame larger than its [`FrameLimit`] with
+/// [`ConnectionError::FrameTooLarge`], as soon as it has read the frame's size and before it
+/// buffers the frame.
+#[derive(Clone, Debug, Default)]
+pub struct Codec {
+    frame_limit: FrameLimit,
+}
+
+impl Codec {
+    /// A codec whose decoder accepts frames up to `frame_limit`, which its connection sets once
+    /// the broker announces its maximum message size.
+    pub fn new(frame_limit: FrameLimit) -> Self {
+        Self { frame_limit }
+    }
+
+    /// The frame size announced by the first four bytes of `src`, refused when it exceeds the
+    /// limit.
+    fn frame_size(&self, announced: u32) -> Result<usize, ConnectionError> {
+        // `messageSize` refers only to _remaining_ message size, so we add 4 to get total frame
+        // size
+        let size = announced as usize + 4;
+        let max_frame_size = self.frame_limit.max_frame_size();
+        if size > max_frame_size {
+            return Err(ConnectionError::FrameTooLarge {
+                size,
+                max_frame_size,
+            });
+        }
+        Ok(size)
+    }
+}
 
 #[cfg(any(
     feature = "tokio-runtime",
@@ -299,9 +386,7 @@ impl tokio_util::codec::Decoder for Codec {
         trace!("Decoder received {} bytes", src.len());
         if src.len() >= 4 {
             let mut buf = Cursor::new(src);
-            // `messageSize` refers only to _remaining_ message size, so we add 4 to get total frame
-            // size
-            let message_size = buf.get_u32() as usize + 4;
+            let message_size = self.frame_size(buf.get_u32())?;
             let src = buf.into_inner();
             if src.len() >= message_size {
                 let msg = {
@@ -426,9 +511,7 @@ impl asynchronous_codec::Decoder for Codec {
         trace!("Decoder received {} bytes", src.len());
         if src.len() >= 4 {
             let mut buf = Cursor::new(src);
-            // `messageSize` refers only to _remaining_ message size, so we add 4 to get total frame
-            // size
-            let message_size = buf.get_u32() as usize + 4;
+            let message_size = self.frame_size(buf.get_u32())?;
             let src = buf.into_inner();
             if src.len() >= message_size {
                 let msg = {
@@ -635,7 +718,70 @@ mod tests {
     use bytes::BytesMut;
     use tokio_util::codec::{Decoder, Encoder};
 
-    use crate::message::Codec;
+    use crate::{
+        error::ConnectionError,
+        message::{Codec, FrameLimit, DEFAULT_MAX_MESSAGE_SIZE, MESSAGE_SIZE_FRAME_PADDING},
+    };
+
+    /// The first four bytes of a frame of `size` bytes: the size of what follows them.
+    fn frame_header(size: usize) -> BytesMut {
+        let remaining = u32::try_from(size - 4).unwrap();
+        BytesMut::from(&remaining.to_be_bytes()[..])
+    }
+
+    #[test]
+    fn a_frame_above_the_limit_is_refused_from_its_size_alone() {
+        let limit = FrameLimit::default();
+        let max_frame_size = (DEFAULT_MAX_MESSAGE_SIZE + MESSAGE_SIZE_FRAME_PADDING) as usize;
+        assert_eq!(limit.max_frame_size(), max_frame_size);
+        let mut codec = Codec::new(limit);
+
+        // Only the size has arrived: a frame of the limit waits for the rest of its bytes.
+        assert!(codec
+            .decode(&mut frame_header(max_frame_size))
+            .unwrap()
+            .is_none());
+        // One byte more is refused before anything else is read.
+        match codec.decode(&mut frame_header(max_frame_size + 1)) {
+            Err(ConnectionError::FrameTooLarge {
+                size,
+                max_frame_size: refused_at,
+            }) => {
+                assert_eq!(size, max_frame_size + 1);
+                assert_eq!(refused_at, max_frame_size);
+            }
+            other => panic!("expected FrameTooLarge, got {other:?}"),
+        }
+        // The largest size a frame can announce, four gigabytes.
+        assert!(matches!(
+            codec.decode(&mut BytesMut::from(&u32::MAX.to_be_bytes()[..])),
+            Err(ConnectionError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn the_limit_follows_the_maximum_message_size_the_broker_announces() {
+        let limit = FrameLimit::default();
+        let mut codec = Codec::new(limit.clone());
+        limit.set_max_message_size(1024);
+        let max_frame_size = 1024 + MESSAGE_SIZE_FRAME_PADDING as usize;
+        assert_eq!(limit.max_frame_size(), max_frame_size);
+        assert!(codec
+            .decode(&mut frame_header(max_frame_size))
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            codec.decode(&mut frame_header(max_frame_size + 1)),
+            Err(ConnectionError::FrameTooLarge { .. })
+        ));
+
+        // A broker that allows more raises the limit with it.
+        limit.set_max_message_size(16 * 1024 * 1024);
+        assert!(codec
+            .decode(&mut frame_header(16 * 1024 * 1024))
+            .unwrap()
+            .is_none());
+    }
 
     #[test]
     fn parse_simple_command() {
@@ -644,7 +790,7 @@ mod tests {
             115, 45, 118, 54, 46, 48, 46, 48, 32, 12, 42, 4, 110, 111, 110, 101,
         ];
 
-        let message = Codec.decode(&mut input.into()).unwrap().unwrap();
+        let message = Codec::default().decode(&mut input.into()).unwrap().unwrap();
 
         {
             let connect = message.command.connect.as_ref().unwrap();
@@ -654,7 +800,7 @@ mod tests {
         }
 
         let mut output = BytesMut::with_capacity(38);
-        Codec.encode(message, &mut output).unwrap();
+        Codec::default().encode(message, &mut output).unwrap();
         assert_eq!(&output, input);
     }
 
@@ -668,7 +814,7 @@ mod tests {
             0x2D, 0x70, 0x75, 0x6C, 0x73, 0x61, 0x72, 0x2D, 0x38,
         ];
 
-        let message = Codec.decode(&mut input.into()).unwrap().unwrap();
+        let message = Codec::default().decode(&mut input.into()).unwrap().unwrap();
         {
             let send = message.command.send.as_ref().unwrap();
             assert_eq!(send.producer_id, 0);
@@ -683,7 +829,7 @@ mod tests {
         }
 
         let mut output = BytesMut::with_capacity(65);
-        Codec.encode(message, &mut output).unwrap();
+        Codec::default().encode(message, &mut output).unwrap();
         assert_eq!(&output, input);
     }
 }

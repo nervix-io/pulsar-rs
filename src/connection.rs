@@ -32,7 +32,7 @@ use crate::{
     executor::{Executor, ExecutorKind},
     message::{
         proto::{self, command_subscribe::SubType},
-        BaseCommand, Codec, Message,
+        BaseCommand, Codec, FrameLimit, Message,
     },
     producer::{self, ProducerOptions},
     Certificate,
@@ -1263,6 +1263,9 @@ impl<Exe: Executor> Connection<Exe> {
         operation_timeout: Duration,
         outbound_channel_size: usize,
     ) -> Result<ConnectionSender<Exe>, ConnectionError> {
+        // The decoder's limit, which the connection sets once the broker announces its maximum
+        // message size.
+        let frame_limit = FrameLimit::default();
         match executor.kind() {
             #[cfg(feature = "tokio-runtime")]
             ExecutorKind::Tokio => {
@@ -1279,10 +1282,9 @@ impl<Exe: Executor> Connection<Exe> {
                     builder.danger_accept_invalid_certs(allow_insecure_connection);
                     let cx = builder.build()?;
                     let cx = tokio_native_tls::TlsConnector::from(cx);
-                    let stream = cx
-                        .connect(&hostname, stream)
-                        .await
-                        .map(|stream| tokio_util::codec::Framed::new(stream, Codec))?;
+                    let stream = cx.connect(&hostname, stream).await.map(|stream| {
+                        tokio_util::codec::Framed::new(stream, Codec::new(frame_limit.clone()))
+                    })?;
 
                     Connection::connect(
                         connection_id,
@@ -1292,12 +1294,15 @@ impl<Exe: Executor> Connection<Exe> {
                         executor,
                         operation_timeout,
                         outbound_channel_size,
+                        frame_limit,
                     )
                     .await
                 } else {
                     let stream = tokio::net::TcpStream::connect(&address)
                         .await
-                        .map(|stream| tokio_util::codec::Framed::new(stream, Codec))?;
+                        .map(|stream| {
+                            tokio_util::codec::Framed::new(stream, Codec::new(frame_limit.clone()))
+                        })?;
 
                     Connection::connect(
                         connection_id,
@@ -1307,6 +1312,7 @@ impl<Exe: Executor> Connection<Exe> {
                         executor,
                         operation_timeout,
                         outbound_channel_size,
+                        frame_limit,
                     )
                     .await
                 }
@@ -1330,7 +1336,9 @@ impl<Exe: Executor> Connection<Exe> {
                             stream,
                         )
                         .await
-                        .map(|stream| tokio_util::codec::Framed::new(stream, Codec))?;
+                        .map(|stream| {
+                            tokio_util::codec::Framed::new(stream, Codec::new(frame_limit.clone()))
+                        })?;
 
                     Connection::connect(
                         connection_id,
@@ -1340,12 +1348,15 @@ impl<Exe: Executor> Connection<Exe> {
                         executor,
                         operation_timeout,
                         outbound_channel_size,
+                        frame_limit,
                     )
                     .await
                 } else {
                     let stream = tokio::net::TcpStream::connect(&address)
                         .await
-                        .map(|stream| tokio_util::codec::Framed::new(stream, Codec))?;
+                        .map(|stream| {
+                            tokio_util::codec::Framed::new(stream, Codec::new(frame_limit.clone()))
+                        })?;
 
                     Connection::connect(
                         connection_id,
@@ -1355,6 +1366,7 @@ impl<Exe: Executor> Connection<Exe> {
                         executor,
                         operation_timeout,
                         outbound_channel_size,
+                        frame_limit,
                     )
                     .await
                 }
@@ -1379,10 +1391,9 @@ impl<Exe: Executor> Connection<Exe> {
                         allow_insecure_connection || !tls_hostname_verification_enabled,
                     );
                     connector = connector.danger_accept_invalid_certs(allow_insecure_connection);
-                    let stream = connector
-                        .connect(&hostname, stream)
-                        .await
-                        .map(|stream| asynchronous_codec::Framed::new(stream, Codec))?;
+                    let stream = connector.connect(&hostname, stream).await.map(|stream| {
+                        asynchronous_codec::Framed::new(stream, Codec::new(frame_limit.clone()))
+                    })?;
 
                     Connection::connect(
                         connection_id,
@@ -1392,12 +1403,19 @@ impl<Exe: Executor> Connection<Exe> {
                         executor,
                         operation_timeout,
                         outbound_channel_size,
+                        frame_limit,
                     )
                     .await
                 } else {
-                    let stream = async_std::net::TcpStream::connect(&address)
-                        .await
-                        .map(|stream| asynchronous_codec::Framed::new(stream, Codec))?;
+                    let stream =
+                        async_std::net::TcpStream::connect(&address)
+                            .await
+                            .map(|stream| {
+                                asynchronous_codec::Framed::new(
+                                    stream,
+                                    Codec::new(frame_limit.clone()),
+                                )
+                            })?;
 
                     Connection::connect(
                         connection_id,
@@ -1407,6 +1425,7 @@ impl<Exe: Executor> Connection<Exe> {
                         executor,
                         operation_timeout,
                         outbound_channel_size,
+                        frame_limit,
                     )
                     .await
                 }
@@ -1431,7 +1450,9 @@ impl<Exe: Executor> Connection<Exe> {
                             stream,
                         )
                         .await
-                        .map(|stream| asynchronous_codec::Framed::new(stream, Codec))?;
+                        .map(|stream| {
+                            asynchronous_codec::Framed::new(stream, Codec::new(frame_limit.clone()))
+                        })?;
 
                     Connection::connect(
                         connection_id,
@@ -1441,12 +1462,19 @@ impl<Exe: Executor> Connection<Exe> {
                         executor,
                         operation_timeout,
                         outbound_channel_size,
+                        frame_limit,
                     )
                     .await
                 } else {
-                    let stream = async_std::net::TcpStream::connect(&address)
-                        .await
-                        .map(|stream| asynchronous_codec::Framed::new(stream, Codec))?;
+                    let stream =
+                        async_std::net::TcpStream::connect(&address)
+                            .await
+                            .map(|stream| {
+                                asynchronous_codec::Framed::new(
+                                    stream,
+                                    Codec::new(frame_limit.clone()),
+                                )
+                            })?;
 
                     Connection::connect(
                         connection_id,
@@ -1456,6 +1484,7 @@ impl<Exe: Executor> Connection<Exe> {
                         executor,
                         operation_timeout,
                         outbound_channel_size,
+                        frame_limit,
                     )
                     .await
                 }
@@ -1472,6 +1501,9 @@ impl<Exe: Executor> Connection<Exe> {
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    /// Connects over `stream`, whose decoder accepts frames up to `frame_limit`: once the broker
+    /// answers, the limit follows the maximum message size it announces, if it announces one.
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect<S>(
         connection_id: Uuid,
         mut stream: S,
@@ -1480,6 +1512,7 @@ impl<Exe: Executor> Connection<Exe> {
         executor: Arc<Exe>,
         operation_timeout: Duration,
         outbound_channel_size: usize,
+        frame_limit: FrameLimit,
     ) -> Result<ConnectionSender<Exe>, ConnectionError>
     where
         S: Stream<Item = Result<Message, ConnectionError>>,
@@ -1526,6 +1559,9 @@ impl<Exe: Executor> Connection<Exe> {
         let max_message_size = connected
             .max_message_size
             .and_then(|size| u32::try_from(size).ok());
+        if let Some(max_message_size) = max_message_size {
+            frame_limit.set_max_message_size(max_message_size);
+        }
 
         let (sink, stream) = stream.split();
         // Data plane: bounded so that producer Send commands experience natural
@@ -2217,11 +2253,14 @@ mod tests {
     use crate::{
         authentication::Authentication,
         error::{AuthenticationError, ConnectionError, SharedError},
-        message::{BaseCommand, Codec, Message},
+        message::{
+            BaseCommand, Codec, FrameLimit, Message, Metadata, Payload, MESSAGE_SIZE_FRAME_PADDING,
+        },
         producer::ProducerMessage,
         proto::{
             base_command::Type as CommandType, AuthData, CommandAuthChallenge, CommandAuthResponse,
-            CommandConnected, CommandError, CommandSendError, ServerError,
+            CommandConnected, CommandError, CommandMessage, CommandPing, CommandSendError,
+            MessageIdData, ServerError,
         },
     };
 
@@ -2385,7 +2424,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let broker = tokio::spawn(async move {
             let (stream, _peer) = listener.accept().await.unwrap();
-            let mut stream = tokio_util::codec::Framed::new(stream, Codec);
+            let mut stream = tokio_util::codec::Framed::new(stream, Codec::default());
             let connect = stream.next().await.unwrap().unwrap();
             assert!(connect.command.connect.is_some());
             stream
@@ -2458,16 +2497,17 @@ mod tests {
     ))]
     async fn connection_auth_challenge_test() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let frame_limit = FrameLimit::default();
 
         let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
-            .map(|stream| tokio_util::codec::Framed::new(stream, Codec))
+            .map(|stream| tokio_util::codec::Framed::new(stream, Codec::new(frame_limit.clone())))
             .unwrap();
 
         let mut server_stream = listener
             .accept()
             .await
-            .map(|(stream, _)| tokio_util::codec::Framed::new(stream, Codec))
+            .map(|(stream, _)| tokio_util::codec::Framed::new(stream, Codec::default()))
             .unwrap();
 
         let auth_count = Arc::new(RwLock::new(0));
@@ -2509,6 +2549,7 @@ mod tests {
             TokioExecutor.into(),
             Duration::from_secs(10),
             100,
+            frame_limit,
         )
         .await;
 
@@ -2557,14 +2598,15 @@ mod tests {
         tokio_util::codec::Framed<tokio::net::TcpStream, Codec>,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let frame_limit = FrameLimit::default();
         let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
-            .map(|stream| tokio_util::codec::Framed::new(stream, Codec))
+            .map(|stream| tokio_util::codec::Framed::new(stream, Codec::new(frame_limit.clone())))
             .unwrap();
         let mut server_stream = listener
             .accept()
             .await
-            .map(|(stream, _)| tokio_util::codec::Framed::new(stream, Codec))
+            .map(|(stream, _)| tokio_util::codec::Framed::new(stream, Codec::default()))
             .unwrap();
         server_stream
             .send(Message {
@@ -2586,6 +2628,7 @@ mod tests {
             TokioExecutor.into(),
             Duration::from_secs(10),
             100,
+            frame_limit,
         )
         .await
         .unwrap();
@@ -2623,6 +2666,88 @@ mod tests {
             message_with_payload(payload_len),
         );
         prost::Message::encoded_len(&message.payload.unwrap().metadata)
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn connection_refuses_a_frame_above_the_announced_max_message_size() {
+        let max_message_size: u32 = 256;
+        let (sender, mut server_stream) = connect_to_server(CommandConnected {
+            max_message_size: Some(max_message_size as i32),
+            ..Default::default()
+        })
+        .await;
+
+        // A frame within the limit is read as before: the connection answers a ping.
+        server_stream
+            .send(Message {
+                command: BaseCommand {
+                    r#type: CommandType::Ping as i32,
+                    ping: Some(CommandPing {}),
+                    ..Default::default()
+                },
+                payload: None,
+            })
+            .await
+            .unwrap();
+        let pong = server_stream.next().await.unwrap().unwrap();
+        assert!(pong.command.pong.is_some());
+
+        // A message frame larger than the announced maximum message size and its room for the
+        // command and the metadata.
+        server_stream
+            .send(Message {
+                command: BaseCommand {
+                    r#type: CommandType::Message as i32,
+                    message: Some(CommandMessage {
+                        consumer_id: 1,
+                        message_id: MessageIdData {
+                            ledger_id: 1,
+                            entry_id: 1,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                payload: Some(Payload {
+                    metadata: Metadata {
+                        producer_name: "producer".to_string(),
+                        ..Default::default()
+                    },
+                    data: vec![b'x'; 20 * 1024],
+                }),
+            })
+            .await
+            .unwrap();
+
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(error) = sender.error.remove() {
+                    return error;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the connection ends on the oversized frame");
+        match error {
+            ConnectionError::FrameTooLarge {
+                size,
+                max_frame_size,
+            } => {
+                assert_eq!(
+                    max_frame_size,
+                    max_message_size as usize + MESSAGE_SIZE_FRAME_PADDING as usize
+                );
+                assert!(size > max_frame_size);
+            }
+            other => panic!("expected FrameTooLarge, got {other:?}"),
+        }
     }
 
     #[tokio::test]
