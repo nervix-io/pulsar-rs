@@ -105,6 +105,14 @@ pub enum ConnectionError {
         size: usize,
         max_message_size: u32,
     },
+    /// The broker sent a frame larger than the maximum message size it announced for this
+    /// connection allows, with the frame's room for its command and metadata. The connection
+    /// refused it before reading it whole and ended. `size` and `max_frame_size` count the whole
+    /// frame, its four-byte total size included.
+    FrameTooLarge {
+        size: usize,
+        max_frame_size: usize,
+    },
     #[cfg(any(feature = "tokio-runtime", feature = "async-std-runtime"))]
     Tls(native_tls::Error),
     #[cfg(all(
@@ -232,6 +240,14 @@ impl fmt::Display for ConnectionError {
                 f,
                 "Message of {size} bytes exceeds the maximum message size of {max_message_size} \
                  bytes the broker announced"
+            ),
+            ConnectionError::FrameTooLarge {
+                size,
+                max_frame_size,
+            } => write!(
+                f,
+                "Received a frame of {size} bytes, larger than the {max_frame_size} bytes the \
+                 broker's announced maximum message size allows"
             ),
             ConnectionError::Tls(e) => write!(f, "Error connecting TLS stream: {e}"),
             #[cfg(any(

@@ -133,6 +133,25 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                         self.connection.id(),
                         err
                     );
+                    if let ConnectionError::FrameTooLarge {
+                        size,
+                        max_frame_size,
+                    } = err
+                    {
+                        // The broker sent a frame larger than the maximum message size it
+                        // announced. A new connection would receive the same message again, so
+                        // the consumer ends with the error instead of reconnecting.
+                        if let Err(e) = self.tx.send(Err(Error::Connection(err))).await {
+                            error!(
+                                "cannot send the connection's error to the consumer({}): {e}",
+                                self.id
+                            );
+                        }
+                        return Err(Error::Connection(ConnectionError::FrameTooLarge {
+                            size,
+                            max_frame_size,
+                        }));
+                    }
                     self.reconnect().await?;
                 }
             }

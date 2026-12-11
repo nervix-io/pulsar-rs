@@ -103,7 +103,7 @@ impl Broker {
                 let mut drops = drops_rx.clone();
                 drops.mark_unchanged();
                 let connection = ServedConnection {
-                    stream: Framed::new(stream, Codec),
+                    stream: Framed::new(stream, Codec::default()),
                     address,
                     partitions,
                     events: events_tx.clone(),
