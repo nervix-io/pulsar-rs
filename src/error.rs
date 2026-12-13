@@ -50,6 +50,20 @@ impl From<ServiceDiscoveryError> for Error {
     }
 }
 
+impl Error {
+    /// The connection failure beneath this error, whichever operation met it: a lookup, a
+    /// consumer's or a producer's request, or a connection of its own.
+    pub fn connection_error(&self) -> Option<&ConnectionError> {
+        match self {
+            Error::Connection(error)
+            | Error::Consumer(ConsumerError::Connection(error))
+            | Error::Producer(ProducerError::Connection(error))
+            | Error::ServiceDiscovery(ServiceDiscoveryError::Connection(error)) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -105,13 +119,21 @@ pub enum ConnectionError {
         size: usize,
         max_message_size: u32,
     },
-    /// The broker sent a frame larger than the maximum message size it announced for this
-    /// connection allows, with the frame's room for its command and metadata. The connection
-    /// refused it before reading it whole and ended. `size` and `max_frame_size` count the whole
-    /// frame, its four-byte total size included.
+    /// The broker sent a frame larger than the connection's maximum message size allows, with the
+    /// frame's room for its command and metadata: the client's
+    /// [`ReceiveLimit`](crate::message::ReceiveLimit) where it has one, else the maximum the broker
+    /// announced. The connection refused it before reading it whole and ended. `size` and
+    /// `max_frame_size` count the whole frame, its four-byte total size included.
     FrameTooLarge {
         size: usize,
         max_frame_size: usize,
+    },
+    /// When the connection opened, the broker announced a maximum message size larger than the
+    /// client's [`ReceiveLimit`](crate::message::ReceiveLimit) allows, so the client refused the
+    /// connection. `announced` is the protocol default for a broker that announced none.
+    AnnouncedMaxMessageSizeTooLarge {
+        announced: u32,
+        max_message_size: u32,
     },
     #[cfg(any(feature = "tokio-runtime", feature = "async-std-runtime"))]
     Tls(native_tls::Error),
@@ -247,7 +269,15 @@ impl fmt::Display for ConnectionError {
             } => write!(
                 f,
                 "Received a frame of {size} bytes, larger than the {max_frame_size} bytes the \
-                 broker's announced maximum message size allows"
+                 connection's maximum message size allows"
+            ),
+            ConnectionError::AnnouncedMaxMessageSizeTooLarge {
+                announced,
+                max_message_size,
+            } => write!(
+                f,
+                "The broker announced a maximum message size of {announced} bytes, larger than \
+                 the client's maximum of {max_message_size} bytes"
             ),
             ConnectionError::Tls(e) => write!(f, "Error connecting TLS stream: {e}"),
             #[cfg(any(

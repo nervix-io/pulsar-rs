@@ -152,7 +152,30 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                             max_frame_size,
                         }));
                     }
-                    self.reconnect().await?;
+                    if let Err(error) = self.reconnect().await {
+                        if let Some(&ConnectionError::AnnouncedMaxMessageSizeTooLarge {
+                            announced,
+                            max_message_size,
+                        }) = error.connection_error()
+                        {
+                            // The broker announced a larger maximum message size than the
+                            // client's own. Every new connection to it is refused alike, so the
+                            // consumer ends with the error instead of trying again.
+                            let refusal = Error::Connection(
+                                ConnectionError::AnnouncedMaxMessageSizeTooLarge {
+                                    announced,
+                                    max_message_size,
+                                },
+                            );
+                            if let Err(e) = self.tx.send(Err(refusal)).await {
+                                error!(
+                                    "cannot send the connection's refusal to the consumer({}): {e}",
+                                    self.id
+                                );
+                            }
+                        }
+                        return Err(error);
+                    }
                 }
             }
 

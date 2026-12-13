@@ -32,7 +32,7 @@ use crate::{
     executor::{Executor, ExecutorKind},
     message::{
         proto::{self, command_subscribe::SubType},
-        BaseCommand, Codec, FrameLimit, Message,
+        BaseCommand, Codec, FrameLimit, Message, ReceiveLimit,
     },
     producer::{self, ProducerOptions},
     Certificate,
@@ -137,6 +137,8 @@ pub(crate) struct Receiver<S: Stream<Item = Result<Message, ConnectionError>>> {
     shutdown: Pin<Box<oneshot::Receiver<()>>>,
     ping: Option<oneshot::Sender<()>>,
     auth_challenge: mpsc::UnboundedSender<()>,
+    /// The client's own limit, told of a frame the decoder refuses.
+    receive_limit: Option<ReceiveLimit>,
 }
 
 impl<S: Stream<Item = Result<Message, ConnectionError>>> Receiver<S> {
@@ -148,8 +150,10 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Receiver<S> {
         registrations: mpsc::UnboundedReceiver<Register>,
         shutdown: oneshot::Receiver<()>,
         auth_challenge: mpsc::UnboundedSender<()>,
+        receive_limit: Option<ReceiveLimit>,
     ) -> Receiver<S> {
         Receiver {
+            receive_limit,
             inbound: Box::pin(inbound),
             control_tx,
             error,
@@ -368,6 +372,9 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Future for Receiver<S> 
                 }
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Err(e))) => {
+                    if let Some(receive_limit) = &self.receive_limit {
+                        receive_limit.report_refused_frame(&e);
+                    }
                     self.error.set(e);
                     return Poll::Ready(Err(()));
                 }
@@ -1093,6 +1100,7 @@ impl<Exe: Executor> Connection<Exe> {
         operation_timeout: Duration,
         outbound_channel_size: usize,
         executor: Arc<Exe>,
+        receive_limit: Option<ReceiveLimit>,
     ) -> Result<Connection<Exe>, ConnectionError> {
         if url.scheme() != "pulsar" && url.scheme() != "pulsar+ssl" {
             error!("invalid scheme: {}", url.scheme());
@@ -1152,6 +1160,7 @@ impl<Exe: Executor> Connection<Exe> {
                 executor.clone(),
                 operation_timeout,
                 outbound_channel_size,
+                receive_limit.clone(),
             );
             let delay_f = executor.delay(connection_timeout);
 
@@ -1265,10 +1274,14 @@ impl<Exe: Executor> Connection<Exe> {
         executor: Arc<Exe>,
         operation_timeout: Duration,
         outbound_channel_size: usize,
+        receive_limit: Option<ReceiveLimit>,
     ) -> Result<ConnectionSender<Exe>, ConnectionError> {
-        // The decoder's limit, which the connection sets once the broker announces its maximum
-        // message size.
-        let frame_limit = FrameLimit::default();
+        // The decoder's limit: the client's own, or the one the connection sets once the broker
+        // announces its maximum message size.
+        let frame_limit = match &receive_limit {
+            Some(receive_limit) => receive_limit.frame_limit(),
+            None => FrameLimit::default(),
+        };
         match executor.kind() {
             #[cfg(feature = "tokio-runtime")]
             ExecutorKind::Tokio => {
@@ -1298,6 +1311,7 @@ impl<Exe: Executor> Connection<Exe> {
                         operation_timeout,
                         outbound_channel_size,
                         frame_limit,
+                        receive_limit,
                     )
                     .await
                 } else {
@@ -1316,6 +1330,7 @@ impl<Exe: Executor> Connection<Exe> {
                         operation_timeout,
                         outbound_channel_size,
                         frame_limit,
+                        receive_limit,
                     )
                     .await
                 }
@@ -1352,6 +1367,7 @@ impl<Exe: Executor> Connection<Exe> {
                         operation_timeout,
                         outbound_channel_size,
                         frame_limit,
+                        receive_limit,
                     )
                     .await
                 } else {
@@ -1370,6 +1386,7 @@ impl<Exe: Executor> Connection<Exe> {
                         operation_timeout,
                         outbound_channel_size,
                         frame_limit,
+                        receive_limit,
                     )
                     .await
                 }
@@ -1407,6 +1424,7 @@ impl<Exe: Executor> Connection<Exe> {
                         operation_timeout,
                         outbound_channel_size,
                         frame_limit,
+                        receive_limit,
                     )
                     .await
                 } else {
@@ -1429,6 +1447,7 @@ impl<Exe: Executor> Connection<Exe> {
                         operation_timeout,
                         outbound_channel_size,
                         frame_limit,
+                        receive_limit,
                     )
                     .await
                 }
@@ -1466,6 +1485,7 @@ impl<Exe: Executor> Connection<Exe> {
                         operation_timeout,
                         outbound_channel_size,
                         frame_limit,
+                        receive_limit,
                     )
                     .await
                 } else {
@@ -1488,6 +1508,7 @@ impl<Exe: Executor> Connection<Exe> {
                         operation_timeout,
                         outbound_channel_size,
                         frame_limit,
+                        receive_limit,
                     )
                     .await
                 }
@@ -1504,8 +1525,10 @@ impl<Exe: Executor> Connection<Exe> {
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    /// Connects over `stream`, whose decoder accepts frames up to `frame_limit`: once the broker
-    /// answers, the limit follows the maximum message size it announces, if it announces one.
+    /// Connects over `stream`, whose decoder accepts frames up to `frame_limit`. Without a
+    /// `receive_limit`, once the broker answers, the limit follows the maximum message size it
+    /// announces, if it announces one. With one, the limit stays the client's own, and a broker
+    /// announcing a larger maximum message size is refused.
     #[allow(clippy::too_many_arguments)]
     pub async fn connect<S>(
         connection_id: Uuid,
@@ -1516,6 +1539,7 @@ impl<Exe: Executor> Connection<Exe> {
         operation_timeout: Duration,
         outbound_channel_size: usize,
         frame_limit: FrameLimit,
+        receive_limit: Option<ReceiveLimit>,
     ) -> Result<ConnectionSender<Exe>, ConnectionError>
     where
         S: Stream<Item = Result<Message, ConnectionError>>,
@@ -1554,16 +1578,26 @@ impl<Exe: Executor> Connection<Exe> {
 
                 Ok(c)
             }
-            Some(Err(e)) => Err(e),
+            Some(Err(e)) => {
+                if let Some(receive_limit) = &receive_limit {
+                    receive_limit.report_refused_frame(&e);
+                }
+                Err(e)
+            }
             None => Err(ConnectionError::Disconnected),
         }?;
         // A broker leaves the field out rather than announce a negative size, so a negative one
-        // limits nothing.
+        // is no announcement.
         let max_message_size = connected
             .max_message_size
             .and_then(|size| u32::try_from(size).ok());
-        if let Some(max_message_size) = max_message_size {
-            frame_limit.set_max_message_size(max_message_size);
+        match &receive_limit {
+            Some(receive_limit) => receive_limit.admit_announcement(max_message_size)?,
+            None => {
+                if let Some(max_message_size) = max_message_size {
+                    frame_limit.set_max_message_size(max_message_size);
+                }
+            }
         }
 
         let (sink, stream) = stream.split();
@@ -1587,6 +1621,7 @@ impl<Exe: Executor> Connection<Exe> {
                     registrations_rx,
                     receiver_shutdown_rx,
                     auth_challenge_tx,
+                    receive_limit,
                 )
                 .map(|_| ()),
             ))
@@ -2307,6 +2342,7 @@ mod tests {
             registrations_rx,
             receiver_shutdown_rx,
             auth_challenge_tx,
+            None,
         );
 
         assert!(futures::poll!(&mut receiver).is_pending());
@@ -2362,6 +2398,7 @@ mod tests {
             registrations_rx,
             receiver_shutdown_rx,
             auth_challenge_tx,
+            None,
         )));
 
         if error.is_set() {
@@ -2399,6 +2436,7 @@ mod tests {
             registrations_rx,
             receiver_shutdown_rx,
             auth_challenge_tx,
+            None,
         )));
 
         let pong = tokio::time::timeout(Duration::from_secs(1), control_rx.recv())
@@ -2459,6 +2497,7 @@ mod tests {
             Duration::from_secs(5),
             1,
             Arc::new(TokioExecutor),
+            None,
         )
         .await
         .err()
@@ -2553,6 +2592,7 @@ mod tests {
             Duration::from_secs(10),
             100,
             frame_limit,
+            None,
         )
         .await;
 
@@ -2632,6 +2672,7 @@ mod tests {
             Duration::from_secs(10),
             100,
             frame_limit,
+            None,
         )
         .await
         .unwrap();
@@ -3082,3 +3123,14 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(
+    test,
+    any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    )
+))]
+#[path = "connection_receive_limit_tests.rs"]
+mod receive_limit_tests;

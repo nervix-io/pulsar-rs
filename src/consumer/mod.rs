@@ -449,6 +449,17 @@ impl<T: DeserializeMessage + 'static, Exe: Executor> Stream for Consumer<T, Exe>
 #[path = "frame_limit_tests.rs"]
 mod frame_limit_tests;
 
+#[cfg(all(
+    test,
+    any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    )
+))]
+#[path = "receive_limit_tests.rs"]
+mod receive_limit_tests;
+
 #[cfg(test)]
 mod tests {
     use std::{

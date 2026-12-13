@@ -209,7 +209,7 @@ pub use executor::Executor;
 pub use executor::TokioExecutor;
 pub use message::{
     proto::{self, command_subscribe::SubType, CommandSendReceipt},
-    Payload,
+    Payload, ReceiveLimit, ReceiveLimitExceeded,
 };
 pub use producer::{MultiTopicProducer, Producer, ProducerOptions};
 
