@@ -1,7 +1,9 @@
 //! low level structures used to send and process raw messages
 use std::{
     convert::TryFrom,
+    fmt,
     io::Cursor,
+    num::NonZeroU32,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -251,7 +253,8 @@ pub const MESSAGE_SIZE_FRAME_PADDING: u32 = 10 * 1024;
 /// It starts at the frame of [`DEFAULT_MAX_MESSAGE_SIZE`]. Once the broker answers the
 /// connection, the connection sets it from the maximum message size the broker announces, if it
 /// announces one, as the official Java client does. A broker sends no larger frame, so a larger
-/// one, from a broken broker or a tampered link, is refused before it is read whole.
+/// one, from a broken broker or a tampered link, is refused before it is read whole. A client with
+/// a [`ReceiveLimit`] fixes it at the frame of its own maximum message size instead.
 #[derive(Clone, Debug)]
 pub struct FrameLimit(Arc<AtomicUsize>);
 
@@ -282,6 +285,102 @@ impl FrameLimit {
 impl Default for FrameLimit {
     fn default() -> Self {
         Self::for_max_message_size(DEFAULT_MAX_MESSAGE_SIZE)
+    }
+}
+
+/// What a broker sent or announced beyond a client's [`ReceiveLimit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveLimitExceeded {
+    /// When the connection opened, the broker announced a maximum message size larger than the
+    /// client's own. A broker that announces none is taken at the protocol's
+    /// [`DEFAULT_MAX_MESSAGE_SIZE`], as the official Java client takes it.
+    Announced {
+        announced: u32,
+        max_message_size: u32,
+    },
+    /// The broker sent a frame larger than the client's maximum message size and the frame's room
+    /// for its command and metadata. Both sizes count the whole frame, its four-byte total size
+    /// included.
+    Frame { size: usize, max_frame_size: usize },
+}
+
+/// A client's own maximum message size, which no broker can raise, and the observer told of every
+/// connection that refuses a broker for it.
+///
+/// A client with a receive limit refuses a connection whose broker announces a larger maximum
+/// message size, with [`ConnectionError::AnnouncedMaxMessageSizeTooLarge`], and reads frames up
+/// to this size and [`MESSAGE_SIZE_FRAME_PADDING`] whatever its broker announces. It refuses a
+/// larger frame with [`ConnectionError::FrameTooLarge`]. Each refusal ends the connection, and the
+/// observer hears of it first, whichever operation opened or was reading the connection: a
+/// lookup, a consumer's reconnection or a producer's send.
+#[derive(Clone)]
+pub struct ReceiveLimit {
+    max_message_size: NonZeroU32,
+    on_exceeded: Arc<dyn Fn(ReceiveLimitExceeded) + Send + Sync>,
+}
+
+impl ReceiveLimit {
+    /// A limit of `max_message_size` bytes per message, which reports each refusal to
+    /// `on_exceeded`.
+    pub fn new(
+        max_message_size: NonZeroU32,
+        on_exceeded: impl Fn(ReceiveLimitExceeded) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            max_message_size,
+            on_exceeded: Arc::new(on_exceeded),
+        }
+    }
+
+    /// The largest message the client accepts, in bytes.
+    pub fn max_message_size(&self) -> u32 {
+        self.max_message_size.get()
+    }
+
+    /// The decoder limit of a connection under this limit, which no announcement changes.
+    pub(crate) fn frame_limit(&self) -> FrameLimit {
+        FrameLimit::for_max_message_size(self.max_message_size())
+    }
+
+    /// Admits the maximum message size a broker announced when the connection opened, or refuses
+    /// the connection, after telling the observer, when it is larger than this limit.
+    pub(crate) fn admit_announcement(&self, announced: Option<u32>) -> Result<(), ConnectionError> {
+        let announced = announced.unwrap_or(DEFAULT_MAX_MESSAGE_SIZE);
+        let max_message_size = self.max_message_size();
+        if announced <= max_message_size {
+            return Ok(());
+        }
+        (self.on_exceeded)(ReceiveLimitExceeded::Announced {
+            announced,
+            max_message_size,
+        });
+        Err(ConnectionError::AnnouncedMaxMessageSizeTooLarge {
+            announced,
+            max_message_size,
+        })
+    }
+
+    /// Tells the observer when `error`, which ends a connection's reading, refused a frame.
+    pub(crate) fn report_refused_frame(&self, error: &ConnectionError) {
+        if let ConnectionError::FrameTooLarge {
+            size,
+            max_frame_size,
+        } = error
+        {
+            (self.on_exceeded)(ReceiveLimitExceeded::Frame {
+                size: *size,
+                max_frame_size: *max_frame_size,
+            });
+        }
+    }
+}
+
+impl fmt::Debug for ReceiveLimit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReceiveLimit")
+            .field("max_message_size", &self.max_message_size)
+            .finish_non_exhaustive()
     }
 }
 

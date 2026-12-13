@@ -8,7 +8,10 @@ use futures::{channel::oneshot, lock::Mutex};
 use rand::Rng;
 use url::Url;
 
-use crate::{connection::Connection, error::ConnectionError, executor::Executor, Certificate};
+use crate::{
+    connection::Connection, error::ConnectionError, executor::Executor, message::ReceiveLimit,
+    Certificate,
+};
 
 /// holds connection information for a broker
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -262,10 +265,13 @@ pub struct ConnectionManager<Exe: Executor> {
     pub(crate) tls_options: TlsOptions,
     certificate_chain: Vec<Certificate>,
     outbound_channel_size: usize,
+    /// The client's own maximum message size, which every connection keeps to.
+    receive_limit: Option<ReceiveLimit>,
 }
 
 impl<Exe: Executor> ConnectionManager<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         url: String,
         auth: Option<Arc<Mutex<Box<dyn crate::authentication::Authentication>>>>,
@@ -274,6 +280,7 @@ impl<Exe: Executor> ConnectionManager<Exe> {
         tls: Option<TlsOptions>,
         outbound_channel_size: usize,
         executor: Arc<Exe>,
+        receive_limit: Option<ReceiveLimit>,
     ) -> Result<Self, ConnectionError> {
         let connection_retry_options = connection_retry.unwrap_or_default();
         let tls_options = tls.unwrap_or_default();
@@ -330,6 +337,7 @@ impl<Exe: Executor> ConnectionManager<Exe> {
             tls_options,
             certificate_chain,
             outbound_channel_size,
+            receive_limit,
         };
         let broker_address = BrokerAddress {
             url: url.clone(),
@@ -441,6 +449,7 @@ impl<Exe: Executor> ConnectionManager<Exe> {
                 self.operation_retry_options.operation_timeout,
                 self.outbound_channel_size,
                 self.executor.clone(),
+                self.receive_limit.clone(),
             )
             .await
             {

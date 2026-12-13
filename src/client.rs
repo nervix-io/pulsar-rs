@@ -17,7 +17,7 @@ use crate::{
     executor::Executor,
     message::{
         proto::{self, CommandSendReceipt},
-        Payload,
+        Payload, ReceiveLimit,
     },
     producer::{self, ProducerBuilder, SendFuture},
     service_discovery::ServiceDiscovery,
@@ -181,6 +181,7 @@ impl<Exe: Executor> Pulsar<Exe> {
         tls_options: Option<TlsOptions>,
         outbound_channel_size: Option<usize>,
         executor: Exe,
+        receive_limit: Option<ReceiveLimit>,
     ) -> Result<Self, Error> {
         let url: String = url.into();
         let executor = Arc::new(executor);
@@ -194,6 +195,7 @@ impl<Exe: Executor> Pulsar<Exe> {
             tls_options,
             outbound_channel_size,
             executor.clone(),
+            receive_limit,
         )
         .await?;
         let manager = Arc::new(manager);
@@ -256,6 +258,7 @@ impl<Exe: Executor> Pulsar<Exe> {
             operation_retry_options: None,
             tls_options: None,
             outbound_channel_size: None,
+            receive_limit: None,
             executor,
         }
     }
@@ -491,6 +494,7 @@ pub struct PulsarBuilder<Exe: Executor> {
     operation_retry_options: Option<OperationRetryOptions>,
     tls_options: Option<TlsOptions>,
     outbound_channel_size: Option<usize>,
+    receive_limit: Option<ReceiveLimit>,
     executor: Exe,
 }
 
@@ -623,6 +627,18 @@ impl<Exe: Executor> PulsarBuilder<Exe> {
         self
     }
 
+    /// The client's own maximum message size, which no broker can raise (default: none, so each
+    /// connection reads up to the maximum message size its broker announces).
+    ///
+    /// Every connection the client opens, for a lookup, a consumer or a producer, refuses a broker
+    /// that announces a larger maximum message size, and reads no frame larger than this size
+    /// allows. The limit's observer hears of each refusal before the operation that met it fails.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub fn with_receive_limit(mut self, receive_limit: ReceiveLimit) -> Self {
+        self.receive_limit = Some(receive_limit);
+        self
+    }
+
     /// creates the Pulsar client and connects it
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn build(self) -> Result<Pulsar<Exe>, Error> {
@@ -633,6 +649,7 @@ impl<Exe: Executor> PulsarBuilder<Exe> {
             operation_retry_options,
             tls_options,
             outbound_channel_size,
+            receive_limit,
             executor,
         } = self;
 
@@ -644,6 +661,7 @@ impl<Exe: Executor> PulsarBuilder<Exe> {
             tls_options,
             outbound_channel_size,
             executor,
+            receive_limit,
         )
         .await?;
 
